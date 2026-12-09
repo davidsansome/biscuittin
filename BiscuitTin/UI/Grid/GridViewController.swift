@@ -147,6 +147,8 @@ final class GridViewController: UIViewController {
     }()
 
     private let backupInfoBar = BackupInfoBar()
+    private let unreachableBanner = ImmichUnreachableBanner()
+    private var lastUnreachableBannerWidth: CGFloat = 0
     private lazy var backupIndicatorButton = UIButton(type: .system)
     private lazy var backupIndicatorItem: UIBarButtonItem = {
         let item = UIBarButtonItem(customView: backupIndicatorButton)
@@ -202,6 +204,8 @@ final class GridViewController: UIViewController {
         if case let .partner(partner) = mode {
             title = partner.name
             configureDateScrubber()
+            configureUnreachableBanner()
+            observeReachability()
             subscribeToSnapshots(env.partnerLibrary.snapshots(of: partner, grouping: env.settings.grouping))
             updateStatusViews()
             return
@@ -221,6 +225,8 @@ final class GridViewController: UIViewController {
         configureDateScrubber()
         configureSearch()
         configureBackupInfoBar()
+        configureUnreachableBanner()
+        observeReachability()
         observeStartupPhase()
 
         // Subscribe before kicking the boot cache so the very first snapshot is not missed.
@@ -269,6 +275,9 @@ final class GridViewController: UIViewController {
         super.viewDidLayoutSubviews()
         env.imageLoader.updateScreenMetrics(scale: view.window?.screen.scale ?? effectiveDisplayScale,
                                             size: view.bounds.size)
+        if !unreachableBanner.isHidden, view.bounds.width != lastUnreachableBannerWidth {
+            updateTopBanner()
+        }
         updateScrubberVisibility()
     }
 
@@ -380,7 +389,7 @@ final class GridViewController: UIViewController {
         config.imagePadding = 4
         config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 6)
 
-        updateBackupInfoBar()
+        updateTopBanner()
 
         if env.immichSession.state == .expired {
             backupIndicatorItem.isHidden = false
@@ -428,30 +437,105 @@ final class GridViewController: UIViewController {
         ])
     }
 
-    private func updateBackupInfoBar() {
-        guard mode == .timeline else { return }
-        let status = env.backupStatus
-        // An expired session has its own notice in the nav bar, and nothing uploads until it
-        // is renewed, so progress here would only be stale.
-        let text = env.immichSession.state == .expired ? nil : status.infoBarText
-        if text != nil, let count = status.progressText {
-            backupInfoBar.configure(title: status.stateTitle, rate: status.rateText, count: count,
-                                    symbol: status.infoBarSymbol, progress: status.progress)
-            setBackupInfoBarVisible(true)
-        } else {
-            setBackupInfoBarVisible(false)
+    private func configureUnreachableBanner() {
+        unreachableBanner.translatesAutoresizingMaskIntoConstraints = false
+        unreachableBanner.isHidden = true
+        unreachableBanner.onRetry = { [weak self] in
+            self?.env.immichReachability.retry()
+        }
+        unreachableBanner.onDismiss = { [weak self] in
+            self?.env.immichReachability.dismiss()
+        }
+        view.addSubview(unreachableBanner)
+        NSLayoutConstraint.activate([
+            unreachableBanner.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            unreachableBanner.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            unreachableBanner.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor)
+        ])
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: GridViewController, _) in
+            if !self.unreachableBanner.isHidden {
+                self.updateTopBanner()
+            }
         }
     }
 
-    private func setBackupInfoBarVisible(_ visible: Bool) {
-        let inset = visible ? BackupInfoBar.height : 0
-        guard additionalSafeAreaInsets.top != inset else { return }
+    private func observeReachability() {
+        Publishers.CombineLatest(env.immichReachability.$state, env.immichReachability.$isDismissed)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _, _ in self?.updateTopBanner() }
+            .store(in: &cancellables)
+        env.immichReachability.$recoveryGeneration
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.reconfigureVisibleCells() }
+            .store(in: &cancellables)
+        if isPartnerLibrary {
+            NotificationCenter.default.publisher(for: ImmichAuthSession.stateDidChangeNotification,
+                                                 object: env.immichSession)
+                .receive(on: RunLoop.main)
+                .sink { [weak self] _ in self?.updateTopBanner() }
+                .store(in: &cancellables)
+        }
+        updateTopBanner()
+    }
+
+    private func updateTopBanner() {
+        guard mode != .map else { return }
+
+        // An expired session has its own notice in the nav bar, and nothing syncs or uploads
+        // until it is renewed.
+        if env.immichSession.state == .expired {
+            setTopBanner(showingUnreachable: false, showingBackup: false, height: 0)
+            return
+        }
+
+        if env.immichReachability.showsBanner {
+            let waitingCount = env.backupStatus.isEnabled ? env.backupStatus.remainingCount : 0
+            let subtitle = ImmichUnreachableBanner.subtitle(
+                isPartnerLibrary: isPartnerLibrary,
+                backupWaitingCount: waitingCount
+            )
+            unreachableBanner.configure(
+                host: env.immichReachability.displayHost,
+                subtitle: subtitle,
+                isChecking: env.immichReachability.state == .checking
+            )
+            let targetWidth = view.bounds.width > 0 ? view.bounds.width : 390
+            lastUnreachableBannerWidth = view.bounds.width
+            let fitted = unreachableBanner.systemLayoutSizeFitting(
+                CGSize(width: targetWidth, height: UIView.layoutFittingCompressedSize.height),
+                withHorizontalFittingPriority: .required,
+                verticalFittingPriority: .fittingSizeLevel
+            )
+            let height = ceil(fitted.height)
+            setTopBanner(showingUnreachable: true, showingBackup: false, height: height)
+            return
+        }
+
+        if mode == .timeline {
+            let status = env.backupStatus
+            if status.infoBarText != nil, let count = status.progressText {
+                backupInfoBar.configure(title: status.stateTitle, rate: status.rateText, count: count,
+                                        symbol: status.infoBarSymbol, progress: status.progress)
+                setTopBanner(showingUnreachable: false, showingBackup: true, height: BackupInfoBar.height)
+                return
+            }
+        }
+
+        setTopBanner(showingUnreachable: false, showingBackup: false, height: 0)
+    }
+
+    private func setTopBanner(showingUnreachable: Bool, showingBackup: Bool, height: CGFloat) {
+        let visibilityChanged = unreachableBanner.isHidden == showingUnreachable
+            || backupInfoBar.isHidden == showingBackup
+        guard additionalSafeAreaInsets.top != height || visibilityChanged else { return }
 
         // Keep a grid that is scrolled to the top showing its first row; anywhere else, the
         // content stays put and the bar simply covers or uncovers a strip of it.
         let wasAtTop = collectionView.contentOffset.y <= -collectionView.adjustedContentInset.top + 1
-        additionalSafeAreaInsets.top = inset
-        backupInfoBar.isHidden = !visible
+        additionalSafeAreaInsets.top = height
+        unreachableBanner.isHidden = !showingUnreachable
+        backupInfoBar.isHidden = !showingBackup
         view.layoutIfNeeded()
         if wasAtTop {
             collectionView.setContentOffset(CGPoint(x: collectionView.contentOffset.x,

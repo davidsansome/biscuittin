@@ -16,6 +16,8 @@ final class RemoteImageFetcher: RemoteImageFetching, @unchecked Sendable {
     private let cache: RemoteThumbnailCache
     private let clientFactory: @Sendable (URL) -> ImmichClient
     private let onCredentialRejected: @Sendable (ImmichCredential?) -> Void
+    private let onServerReachable: (@Sendable () -> Void)?
+    private let onServerUnreachable: (@Sendable (URL, ContinuousClock.Instant) -> Void)?
 
     private let lock = NSLock()
     private var credentialCheck: Task<Void, Never>?
@@ -24,9 +26,13 @@ final class RemoteImageFetcher: RemoteImageFetching, @unchecked Sendable {
     init(session: ImmichAuthSession,
          cache: RemoteThumbnailCache,
          clientFactory: (@Sendable (URL) -> ImmichClient)? = nil,
-         onCredentialRejected: (@Sendable () -> Void)? = nil) {
+         onCredentialRejected: (@Sendable () -> Void)? = nil,
+         onServerReachable: (@Sendable () -> Void)? = nil,
+         onServerUnreachable: (@Sendable (URL, ContinuousClock.Instant) -> Void)? = nil) {
         self.session = session
         self.cache = cache
+        self.onServerReachable = onServerReachable
+        self.onServerUnreachable = onServerUnreachable
         self.clientFactory = clientFactory ?? { url in
             ImmichClient(baseURL: url, credentialProvider: { session.credential })
         }
@@ -63,6 +69,7 @@ final class RemoteImageFetcher: RemoteImageFetching, @unchecked Sendable {
                     throw ImmichError.notConfigured
                 }
                 let client = clientFactory(baseURL)
+                let startedAt = ContinuousClock.now
 
                 let data: Data
                 do {
@@ -77,7 +84,13 @@ final class RemoteImageFetcher: RemoteImageFetching, @unchecked Sendable {
                 } catch ImmichError.unauthorized {
                     await confirmCredentialRejected(using: client, rejectedCredential: credential)
                     throw ImmichError.unauthorized
+                } catch {
+                    if ImmichReachabilityStore.isUnreachableError(error) {
+                        onServerUnreachable?(baseURL, startedAt)
+                    }
+                    throw error
                 }
+                onServerReachable?()
 
                 guard let image = cache.store(data, diskKey: diskKey, memoryKey: memoryKey,
                                               downsamplingTo: maxPixelSize) else {

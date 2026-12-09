@@ -24,6 +24,7 @@ final class AppEnvironment: ObservableObject {
     let searchEngine: SearchEngine
     let searchIndexer: SearchIndexer
     let immichSession: ImmichAuthSession
+    let immichReachability: ImmichReachabilityStore
     let remoteLibrary: RemoteLibraryService
     let partnerLibrary: PartnerLibrary
     let remoteImages: RemoteImageFetcher
@@ -44,23 +45,39 @@ final class AppEnvironment: ObservableObject {
         let rotators = RotatorRegistry.v1
         let database = AppDatabase()
         let immichSession = ImmichAuthSession()
+        let immichReachability = ImmichReachabilityStore(session: immichSession)
         let exporter = LocalAssetExporter()
         let remoteLibrary = RemoteLibraryService(database: database,
                                                  session: immichSession,
                                                  resolver: resolver,
                                                  exporter: exporter,
                                                  registry: rotators)
-        let remoteImages = RemoteImageFetcher(session: immichSession,
-                                              cache: RemoteThumbnailCache())
+        let onServerReachable: @Sendable () -> Void = {
+            immichReachability.recordNetworkSuccess()
+        }
+        let remoteImages = RemoteImageFetcher(
+            session: immichSession,
+            cache: RemoteThumbnailCache(),
+            onServerReachable: onServerReachable,
+            onServerUnreachable: { url, startedAt in
+                immichReachability.recordNetworkFailure(forServerURL: url, startedAt: startedAt)
+            }
+        )
         let backupStatus = BackupStatusStore()
-        let syncEngine = SyncEngine(database: database,
-                                    session: immichSession,
-                                    localLibrary: localLibrary,
-                                    resolver: resolver,
-                                    exporter: exporter,
-                                    remoteLibrary: remoteLibrary,
-                                    settings: settings,
-                                    status: backupStatus)
+        let syncEngine = SyncEngine(
+            database: database,
+            session: immichSession,
+            localLibrary: localLibrary,
+            resolver: resolver,
+            exporter: exporter,
+            remoteLibrary: remoteLibrary,
+            settings: settings,
+            status: backupStatus,
+            onServerReachable: onServerReachable,
+            onServerUnreachable: { url, startedAt in
+                immichReachability.recordNetworkFailure(forServerURL: url, startedAt: startedAt)
+            }
+        )
 
         self.settings = settings
         self.localLibrary = localLibrary
@@ -72,6 +89,7 @@ final class AppEnvironment: ObservableObject {
         self.assetEditor = editor
         self.rotators = rotators
         self.immichSession = immichSession
+        self.immichReachability = immichReachability
         self.remoteLibrary = remoteLibrary
         self.partnerLibrary = PartnerLibrary(remoteLibrary: remoteLibrary)
         self.remoteImages = remoteImages
@@ -104,9 +122,15 @@ final class AppEnvironment: ObservableObject {
                                         remoteLibrary: remoteLibrary,
                                         session: immichSession,
                                         syncEngine: syncEngine,
-                                        searchIndexer: self.searchIndexer)
+                                        searchIndexer: self.searchIndexer,
+                                        reachability: immichReachability)
 
         // Wiring that would otherwise be an initialisation cycle. Still zero I/O (D19).
+        immichReachability.configure(
+            onRecovered: { [weak startup = self.startup] in
+                startup?.recoverAfterReconnect()
+            }
+        )
         imageLoader.attachRemoteFetcher(remoteImages)
         syncEngine.connectBackgroundHandler()
         syncEngine.startMonitoringNetwork()
@@ -123,6 +147,7 @@ final class AppEnvironment: ObservableObject {
                           settings: settings,
                           backupStatus: backupStatus,
                           photoActions: photoActions,
-                          localLibrary: localLibrary)
+                          localLibrary: localLibrary,
+                          reachability: immichReachability)
     }
 }

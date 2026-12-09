@@ -27,6 +27,7 @@ final class SettingsViewModel: ObservableObject {
     private let photoActions: PhotoActionService
     private let settings: AppSettings
     private let localLibrary: LocalLibraryService
+    private let reachability: ImmichReachabilityStore?
     let backupStatus: BackupStatusStore
     private var activeTask: Task<Void, Never>?
     private var activeWorkID = UUID()
@@ -52,7 +53,8 @@ final class SettingsViewModel: ObservableObject {
          settings: AppSettings,
          backupStatus: BackupStatusStore,
          photoActions: PhotoActionService,
-         localLibrary: LocalLibraryService) {
+         localLibrary: LocalLibraryService,
+         reachability: ImmichReachabilityStore? = nil) {
         self.session = session
         self.remoteLibrary = remoteLibrary
         self.timelineStore = timelineStore
@@ -62,6 +64,7 @@ final class SettingsViewModel: ObservableObject {
         self.settings = settings
         self.backupStatus = backupStatus
         self.localLibrary = localLibrary
+        self.reachability = reachability
         self.syncEnabled = settings.syncEnabled
         self.syncScope = settings.syncScope
         self.syncAllowsCellular = settings.syncAllowsCellular
@@ -138,12 +141,15 @@ final class SettingsViewModel: ObservableObject {
         activeTask = Task { [weak self] in
             guard let self else { return }
             defer { self.finishWork(workID) }
+            let serverURL = self.session.baseURL
+            let startedAt = ContinuousClock.now
+            let wasOffline = self.reachability?.state != .reachable
             do {
                 if let owner = self.session.cacheOwner,
                    try await self.remoteLibrary.claimCache(for: owner) {
                     self.imageCache.clearCache()
                 }
-                try await self.remoteLibrary.syncStream(reset: true) { progress in
+                let didSync = try await self.remoteLibrary.syncStream(reset: true) { progress in
                     Task { @MainActor [weak self] in
                         guard let self, self.activeWorkID == workID else { return }
                         self.syncProgress = progress
@@ -156,11 +162,18 @@ final class SettingsViewModel: ObservableObject {
                 // refresh had run, re-arming the coalescer and costing a second full rebuild of
                 // the whole library for no change in the result.
                 guard !Task.isCancelled, self.activeWorkID == workID else { return }
+                if didSync {
+                    self.reachability?.reportReachable(triggerRecovery: false)
+                    if wasOffline { await self.syncEngine.kick() }
+                }
                 self.lastSyncDate = await self.remoteLibrary.lastSyncDate()
             } catch is CancellationError {
                 return
             } catch {
                 guard !Task.isCancelled, self.activeWorkID == workID else { return }
+                if ImmichReachabilityStore.isUnreachableError(error) {
+                    self.reachability?.reportUnreachable(forServerURL: serverURL, startedAt: startedAt)
+                }
                 self.state = self.session.state
                 self.errorMessage = error.userMessage
             }
@@ -300,14 +313,24 @@ final class SettingsViewModel: ObservableObject {
         activeTask = Task { [weak self] in
             guard let self else { return }
             defer { self.finishWork(workID) }
+            let serverURL = self.session.baseURL
+            let startedAt = ContinuousClock.now
+            let wasOffline = self.reachability?.state != .reachable
             do {
-                try await self.remoteLibrary.syncStream(reset: false)
+                let didSync = try await self.remoteLibrary.syncStream(reset: false)
                 guard !Task.isCancelled, self.activeWorkID == workID else { return }
+                if didSync {
+                    self.reachability?.reportReachable(triggerRecovery: false)
+                    if wasOffline { await self.syncEngine.kick() }
+                }
                 self.lastSyncDate = await self.remoteLibrary.lastSyncDate()
             } catch is CancellationError {
                 return
             } catch {
                 guard !Task.isCancelled, self.activeWorkID == workID else { return }
+                if ImmichReachabilityStore.isUnreachableError(error) {
+                    self.reachability?.reportUnreachable(forServerURL: serverURL, startedAt: startedAt)
+                }
                 // A 401 has already marked the session expired; show the re-sign-in row.
                 self.state = self.session.state
                 self.errorMessage = error.userMessage

@@ -164,19 +164,24 @@ actor RemoteLibraryService {
     /// is true) and applies it as it arrives. Replaces the old paged full/delta sync and the
     /// weekly hard-delete sweep alike (D9) — an `AssetDeleteV1` line removes its row immediately,
     /// on whichever call first reports it.
-    func syncStream(reset: Bool = false, progress: (@Sendable (SyncProgress) -> Void)? = nil) async throws {
+    ///
+    /// - Returns: `true` if a sync ran and completed, or `false` if skipped because another sync
+    ///   was already in flight.
+    @discardableResult
+    func syncStream(reset: Bool = false, progress: (@Sendable (SyncProgress) -> Void)? = nil) async throws -> Bool {
         let session = session
-        try await syncStream(client: try makeClient(), reset: reset, progress: progress,
-                             isSignedIn: { session.isConfigured })
+        return try await syncStream(client: try makeClient(), reset: reset, progress: progress,
+                                    isSignedIn: { session.isConfigured })
     }
 
     /// `isSignedIn` is checked before each commit; it is a parameter only so tests can run this
     /// without a Keychain token.
+    @discardableResult
     func syncStream(client: ImmichClient,
                     reset: Bool,
                     progress: (@Sendable (SyncProgress) -> Void)? = nil,
-                    isSignedIn: @escaping @Sendable () -> Bool) async throws {
-        guard activeSyncTask == nil else { return }
+                    isSignedIn: @escaping @Sendable () -> Bool) async throws -> Bool {
+        guard activeSyncTask == nil else { return false }
         let generation = sessionGeneration
         let credential = session.credential
         let task = Task { [self] in
@@ -195,6 +200,7 @@ actor RemoteLibraryService {
         } onCancel: {
             task.cancel()
         }
+        return true
     }
 
     private func runSyncStream(client: ImmichClient,

@@ -56,6 +56,8 @@ actor SyncEngine {
     private let status: BackupStatusStore
     private let network = NetworkMonitor()
     private let uploader: BackgroundUploader
+    private let onServerReachable: (@Sendable () -> Void)?
+    private let onServerUnreachable: (@Sendable (URL?, ContinuousClock.Instant) -> Void)?
 
     private var isRunning = false
     /// The run in progress. Only one runs at a time.
@@ -80,6 +82,9 @@ actor SyncEngine {
     private var serverPause = ServerPause()
     private var serverRetry: Task<Void, Never>?
     private var isServerPaused: Bool { serverPausedUntil.map { $0 > Date() } ?? false }
+    /// Tracks when and against which server each in-flight upload was enqueued in this process,
+    /// so late failures from before a recovery do not re-raise the offline banner.
+    private var enqueuedUploads: [String: (serverURL: URL?, startedAt: ContinuousClock.Instant)] = [:]
 
     init(database: AppDatabase,
          session: ImmichAuthSession,
@@ -89,7 +94,9 @@ actor SyncEngine {
          remoteLibrary: RemoteLibraryService,
          settings: AppSettings,
          status: BackupStatusStore,
-         uploader: BackgroundUploader = .shared) {
+         uploader: BackgroundUploader = .shared,
+         onServerReachable: (@Sendable () -> Void)? = nil,
+         onServerUnreachable: (@Sendable (URL?, ContinuousClock.Instant) -> Void)? = nil) {
         self.uploader = uploader
         self.database = database
         self.session = session
@@ -99,6 +106,8 @@ actor SyncEngine {
         self.remoteLibrary = remoteLibrary
         self.settings = settings
         self.status = status
+        self.onServerReachable = onServerReachable
+        self.onServerUnreachable = onServerUnreachable
     }
 
     // MARK: - Configuration
@@ -124,6 +133,7 @@ actor SyncEngine {
 
     /// Stops the transfers the daemon holds. They return to the queue for the next run.
     func cancelUploads() async {
+        enqueuedUploads.removeAll()
         await uploader.cancelAll()
     }
 
@@ -459,7 +469,18 @@ actor SyncEngine {
         let items = candidates.map {
             Immich.BulkUploadCheckItem(id: $0["local_identifier"], checksum: $0["checksum_hex"])
         }
-        let response = try await client.bulkUploadCheck(items)
+        let requestServerURL = session.baseURL
+        let requestStartedAt = ContinuousClock.now
+        let response: Immich.BulkUploadCheckResponse
+        do {
+            response = try await client.bulkUploadCheck(items)
+        } catch {
+            if ImmichReachabilityStore.isUnreachableError(error) {
+                onServerUnreachable?(requestServerURL, requestStartedAt)
+            }
+            throw error
+        }
+        onServerReachable?()
 
         var duplicates: [(id: String, assetID: String?)] = []
         var accepted: [String] = []
@@ -598,12 +619,15 @@ actor SyncEngine {
                                                    byteCount: export.byteCount,
                                                    bodyFilename: bodyURL.lastPathComponent,
                                                    modifiedBeforeExport: modifiedBeforeExport)
+            let uploadServerURL = session.baseURL
+            let uploadStartedAt = ContinuousClock.now
             do {
                 try uploader.enqueue(request, bodyURL: bodyURL, ticket: ticket)
             } catch {
                 try? FileManager.default.removeItem(at: bodyURL)
                 throw error
             }
+            enqueuedUploads[identifier] = (uploadServerURL, uploadStartedAt)
             uploadsInFlight += 1
             updateRateTicker()
             return export.byteCount
@@ -623,9 +647,11 @@ actor SyncEngine {
         let ticket = outcome.ticket
         let identifier = ticket.localIdentifier
 
+        let enqueued = enqueuedUploads.removeValue(forKey: identifier)
         var refill = true
         switch outcome.result {
         case let .success(response):
+            onServerReachable?()
             do {
                 // "duplicate" is success too: the server already had these bytes, but possibly
                 // in its trash, which is no backup.
@@ -671,6 +697,9 @@ actor SyncEngine {
                 Log.sync.error("Couldn't record upload of \(ticket.filename, privacy: .public): \(error.localizedDescription, privacy: .public)")
             }
         case let .failure(error):
+            if ImmichReachabilityStore.isUnreachableError(error), let enqueued {
+                onServerUnreachable?(enqueued.serverURL, enqueued.startedAt)
+            }
             let kind = await settleFailure(identifier, error: error)
             let cancelled = (error as? URLError)?.code == .cancelled
             if cancelled || NetworkMonitor.isConnectivityError(error) || networkWait != nil {

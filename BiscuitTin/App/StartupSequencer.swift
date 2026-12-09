@@ -27,6 +27,7 @@ final class StartupSequencer: ObservableObject {
     private let session: ImmichAuthSession
     private let syncEngine: SyncEngine
     private let searchIndexer: SearchIndexer
+    private let reachability: ImmichReachabilityStore?
     private var hasStarted = false
     /// The launch sequence runs its own remote sync; a scene activation before that would be
     /// a second one racing it.
@@ -37,13 +38,15 @@ final class StartupSequencer: ObservableObject {
          remoteLibrary: RemoteLibraryService,
          session: ImmichAuthSession,
          syncEngine: SyncEngine,
-         searchIndexer: SearchIndexer) {
+         searchIndexer: SearchIndexer,
+         reachability: ImmichReachabilityStore? = nil) {
         self.localLibrary = localLibrary
         self.timelineStore = timelineStore
         self.remoteLibrary = remoteLibrary
         self.session = session
         self.syncEngine = syncEngine
         self.searchIndexer = searchIndexer
+        self.reachability = reachability
         self.authorizationStatus = localLibrary.authorizationStatus
     }
 
@@ -98,19 +101,40 @@ final class StartupSequencer: ObservableObject {
     /// drains any edit left behind by a previous offline failure (D22).
     private func runRemoteSync() async {
         guard session.isConfigured else { return }
+        let serverURL = session.baseURL
+        let startedAt = ContinuousClock.now
+        let didSync: Bool
         do {
-            try await remoteLibrary.syncStream(reset: false)
+            didSync = try await remoteLibrary.syncStream(reset: false)
         } catch is CancellationError {
             return
         } catch {
+            if ImmichReachabilityStore.isUnreachableError(error) {
+                reachability?.reportUnreachable(forServerURL: serverURL, startedAt: startedAt)
+            }
             Log.immich.error("Sync failed: \(error.localizedDescription, privacy: .public)")
             return
         }
+        guard didSync else { return }
+        // `syncStream` just completed, so no need to trigger another sync via `onRecovered`;
+        // uploads are kicked separately by launch/foreground/recoverAfterReconnect.
+        reachability?.reportReachable(triggerRecovery: false)
         await remoteLibrary.retryPendingEdits()
     }
 
     /// Foreground refresh, so returning to the app picks up server-side changes.
     func sceneDidBecomeActive() {
+        reachability?.resetDismissal()
+        guard hasRunStartupSync else { return }
+        Task {
+            await runRemoteSync()
+            await syncEngine.kick()
+        }
+    }
+
+    /// Runs a metadata catch-up and resumes queued uploads once the server becomes reachable
+    /// again (e.g. after Tailscale reconnects or the user taps Retry on the banner).
+    func recoverAfterReconnect() {
         guard hasRunStartupSync else { return }
         Task {
             await runRemoteSync()
@@ -122,11 +146,16 @@ final class StartupSequencer: ObservableObject {
     /// bounded delta fetch rather than a full page-through of the library.
     func pullToRefresh() async {
         guard hasStarted else { return }
+        let wasOffline = reachability?.state != .reachable
+        reachability?.resetDismissal()
         if session.isConfigured {
             // `syncStream` yields on `remoteLibrary.changes`, which `TimelineStore` observes and
             // patches/rebuilds from directly. Calling `timelineStore.refresh()` right after would
             // race that stream and trigger a second full rebuild.
             await runRemoteSync()
+            if wasOffline, reachability?.state == .reachable {
+                await syncEngine.kick()
+            }
         } else {
             await timelineStore.refresh()
         }
@@ -136,6 +165,7 @@ final class StartupSequencer: ObservableObject {
     /// user's own timeline, which a partner's screen does not show.
     func pullToRefreshPartners() async {
         guard hasStarted else { return }
+        reachability?.resetDismissal()
         await runRemoteSync()
     }
 
