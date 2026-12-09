@@ -42,6 +42,11 @@ final class RemoteThumbnailCache: @unchecked Sendable {
         disk.removeAll()
     }
 
+    /// Waits for pending disk writes to complete. Intended for tests.
+    func flush() {
+        disk.flush()
+    }
+
     /// ImageIO downsampling: decodes straight to the needed size rather than allocating the
     /// full-resolution bitmap first.
     static func decode(_ data: Data, maxPixelSize: CGFloat?) -> UIImage? {

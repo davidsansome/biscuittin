@@ -54,6 +54,11 @@ final class DiskCache: @unchecked Sendable {
         }
     }
 
+    /// Waits for all previously enqueued disk operations to finish. Intended for tests.
+    func flush() {
+        io.sync {}
+    }
+
     // MARK: - Internals
 
     /// Runs on `io`. Defers filesystem I/O out of `init` (D19).

@@ -197,12 +197,9 @@ final class RemotePersistenceFixesTests: XCTestCase {
         // Populate disk directly via a separate cache instance so `cache`'s NSCache is cold.
         let diskOnlyCache = RemoteThumbnailCache()
         diskOnlyCache.store(makeTestPNG(), diskKey: diskKey, memoryKey: memKey, downsamplingTo: 200)
+        diskOnlyCache.flush()
 
-        // Wait for DiskCache's async background write to land on disk.
         let probe = DiskCache(name: "remote-thumbnails")
-        for _ in 0..<50 where probe.data(for: diskKey) == nil {
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
         XCTAssertNotNil(probe.data(for: diskKey), "DiskCache async write should have flushed")
 
         // Memory-only lookup must return nil (no synchronous disk read).
