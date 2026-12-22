@@ -69,6 +69,12 @@ extension RemoteLibraryService {
         isRetryingEdits = true
         defer { isRetryingEdits = false }
 
+        do {
+            try await relinkSupersededMotions()
+        } catch {
+            Log.immich.error("Couldn't re-link an edited Live Photo: \(error.localizedDescription, privacy: .public)")
+        }
+
         guard let writer = try? database.writer() else { return }
         let now = Date().timeIntervalSince1970
         let edits = (try? await writer.read { db in
@@ -111,8 +117,9 @@ extension RemoteLibraryService {
     private func reconcileRotation(_ edit: PendingEditRecord) async throws {
         if let newID = edit.uploadedID, let checksum = edit.uploadedChecksum {
             let client = try makeClient()
-            let record = try await remoteRecord(for: edit.immichID, client: client)
+            var record = try await remoteRecord(for: edit.immichID, client: client)
             let old = try await client.assetInfo(id: edit.immichID)
+            record.livePhotoVideoID = old.livePhotoVideoId
             let capture = ReplacementPlan.captureTime(fileCreatedAt: old.fileCreatedAt,
                                                       localDateTime: old.localDateTime,
                                                       fallback: Date(timeIntervalSince1970: record.captureAt))
@@ -121,7 +128,8 @@ extension RemoteLibraryService {
             try await finishReplacement(oldID: edit.immichID, newID: newID, newChecksumHex: checksum,
                                         isDuplicate: true, capture: capture, record: record,
                                         localIdentifier: nil, localModifiedAt: nil,
-                                        width: nil, height: nil)
+                                        width: nil, height: nil,
+                                        livePhotoVideoID: try await client.assetInfo(id: newID).livePhotoVideoId)
             try await clearUploadedReplacement(id: edit.id)
             guard edit.localIdentifier != nil else { return }   // the remote-only rotation is complete
         }
@@ -157,12 +165,15 @@ extension RemoteLibraryService {
         guard let immichID = try immichID(forLocalIdentifier: localIdentifier) else {
             return   // No remote facet either (any more); same as above.
         }
-        let record = try await remoteRecord(for: immichID, client: try makeClient())
+        let client = try makeClient()
+        let record = try await remoteRecord(for: immichID, client: client)
+        let isLive = MediaKind(phAsset) == .livePhoto
 
         // Read before the bytes, so an edit landing during the read is newer than what is stored.
         let modifiedAt = phAsset.modificationDate
         let sha = try await exporter.checksum(asset: phAsset)
         guard sha != record.checksumHex else {
+            if isLive { try await pushMotionIfChanged(of: phAsset, stillID: immichID, client: client) }
             // Already in step. PhotoKit moves the modification date for changes that leave the
             // bytes alone; replacing anyway would cost a new asset id for nothing.
             let writer = try database.writer()
@@ -178,10 +189,21 @@ extension RemoteLibraryService {
         // The photo changed between the two reads; the retry will see the settled state.
         guard export.sha1Hex == sha else { throw RotationError.assetUnavailable }
 
+        var motion = ReplacementMotion.none
+        if isLive {
+            do {
+                let video = try await exporter.exportMotion(asset: phAsset)
+                motion = .file(video.fileURL, filename: video.filename)
+            } catch LocalAssetExporter.ExportError.noResource {
+                motion = .serverCopy
+            }
+        }
+        defer { if case let .file(url, _) = motion { try? FileManager.default.removeItem(at: url) } }
+
         try await replaceRemoteFile(oldID: immichID, fileURL: export.fileURL,
                                     exportedFilename: export.filename, record: record,
                                     localIdentifier: localIdentifier, localModifiedAt: modifiedAt,
-                                    width: phAsset.pixelWidth, height: phAsset.pixelHeight)
+                                    width: phAsset.pixelWidth, height: phAsset.pixelHeight, motion: motion)
     }
 
     private func clearPendingEdit(id: Int64?) async throws {

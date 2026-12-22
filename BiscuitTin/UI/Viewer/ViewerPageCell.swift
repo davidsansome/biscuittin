@@ -37,6 +37,12 @@ final class ViewerPageCell: UICollectionViewCell {
     /// text selection toggled.
     var onLiveTextChange: (() -> Void)?
 
+    /// Loads the page's Live Photo motion, on the first request to play it.
+    var loadMotion: (() async throws -> LivePhotoMotion)?
+    var onMotionError: ((Error) -> Void)?
+    private var motionView: LivePhotoMotionView?
+    private var motionTask: Task<Void, Never>?
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         contentView.backgroundColor = .clear
@@ -54,6 +60,9 @@ final class ViewerPageCell: UICollectionViewCell {
         videoView.onSingleTap = { [weak self] in self?.onSingleTap?() }
         photoView.onZoomedIn = { [weak self] in self?.requestFullResolution() }
         photoView.onLiveTextChange = { [weak self] in self?.onLiveTextChange?() }
+        photoView.onMotionPress = { [weak self] isPressed in
+            isPressed ? self?.playMotion() : self?.stopMotion()
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -73,6 +82,9 @@ final class ViewerPageCell: UICollectionViewCell {
         liveTextTask = nil
         liveTextSource = nil
         isCurrentPage = false
+        discardMotion()
+        loadMotion = nil
+        photoView.isLivePhoto = false
         photoView.setLiveTextAnalysis(nil)
         clearRotationOverlay()
         photoView.setImage(nil, resetZoom: true)
@@ -104,6 +116,7 @@ final class ViewerPageCell: UICollectionViewCell {
         let isVideo = stub.kind == .video
         photoView.isHidden = isVideo
         videoView.isHidden = !isVideo
+        photoView.isLivePhoto = stub.kind == .livePhoto
         videoView.bottomInset = toolbarInset
 
         // `.opportunistic` delivers a cached low-resolution frame almost immediately and then
@@ -176,6 +189,53 @@ final class ViewerPageCell: UICollectionViewCell {
         }
     }
 
+    // MARK: - Live Photo motion (§23)
+
+    /// Plays the motion once, or until `stopMotion`. Nothing is loaded before it is asked for,
+    /// since browsing past a Live Photo should not download its video.
+    func playMotion() {
+        guard let stub, stub.kind == .livePhoto, isCurrentPage, rotationOverlay.image == nil,
+              photoView.imageView.image != nil, motionTask == nil else { return }
+        if let motionView {
+            motionView.play()
+            return
+        }
+        guard let loadMotion else { return }
+        motionTask = Task { [weak self] in
+            do {
+                let motion = try await loadMotion()
+                guard let self, !Task.isCancelled, self.stub?.id == stub.id else { return }
+                self.motionTask = nil
+                let view = LivePhotoMotionView(motion: motion)
+                self.motionView = view
+                self.photoView.motionView = view
+                view.play()
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                self.motionTask = nil
+                Log.device("ui", "Live Photo \(stub.id.raw) failed to play: \(error)")
+                self.onMotionError?(error)
+            }
+        }
+    }
+
+    func stopMotion() {
+        motionTask?.cancel()
+        motionTask = nil
+        motionView?.stop()
+    }
+
+    /// For the Live badge, which plays on a tap and stops on another.
+    func toggleMotion() {
+        motionTask != nil || motionView?.isPlaying == true ? stopMotion() : playMotion()
+    }
+
+    private func discardMotion() {
+        stopMotion()
+        motionView = nil
+        photoView.motionView = nil
+    }
+
     // MARK: - Live Text (D25)
 
     /// Analysis runs only for the page the user has settled on, never for neighbours being
@@ -188,6 +248,7 @@ final class ViewerPageCell: UICollectionViewCell {
             liveTextTask?.cancel()
             liveTextTask = nil
             photoView.resetLiveText()
+            discardMotion()
         }
     }
 
@@ -236,6 +297,7 @@ final class ViewerPageCell: UICollectionViewCell {
     /// edit completes (§14 P4). `revertPreviewRotation` undoes it if the edit fails.
     func previewRotation(clockwise: Bool) {
         guard stub?.kind != .video, let image = photoView.imageView.image else { return }
+        discardMotion()
 
         // Spin a copy that sits above the scroll view. Rotating the scroll view's own zooming
         // view would fight `zoomScale`, which is itself implemented as a transform.

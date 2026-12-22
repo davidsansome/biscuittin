@@ -38,6 +38,10 @@ final class ViewerPagerController: UIViewController {
     private var collectionView: UICollectionView!
     private let toolbar = ViewerToolbar()
     private let expiredBanner = UIButton(type: .system)
+    private let liveBadge = UIButton(type: .system)
+    /// Active while the expired-session banner is showing, which would otherwise overlap it.
+    private lazy var liveBadgeBelowBanner = liveBadge.topAnchor.constraint(
+        equalTo: expiredBanner.bottomAnchor, constant: 8)
 
     private let transitionDelegate = ViewerTransitionDelegate()
     private weak var transitionSource: ViewerTransitionSource?
@@ -103,6 +107,7 @@ final class ViewerPagerController: UIViewController {
         configureCollectionView()
         configureToolbar()
         configureExpiredBanner()
+        configureLiveBadge()
         configureDismissGesture()
         configureInfoGesture()
     }
@@ -157,6 +162,7 @@ final class ViewerPagerController: UIViewController {
         } else {
             currentCell()?.videoView.pause()
         }
+        currentCell()?.stopMotion()
     }
 
     // MARK: - Setup
@@ -227,6 +233,48 @@ final class ViewerPagerController: UIViewController {
         infoDismissTap = tap
     }
 
+    // MARK: - Live Photos (§23)
+
+    /// Marks a Live Photo, and plays it on a tap: press-and-hold is not discoverable, nor
+    /// something VoiceOver can do.
+    private func configureLiveBadge() {
+        var config = UIButton.Configuration.plain()
+        config.image = UIImage(systemName: "livephoto",
+                               withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
+        config.imagePadding = 4
+        config.attributedTitle = AttributedString("LIVE", attributes: AttributeContainer([
+            .font: UIFont.systemFont(ofSize: 12, weight: .semibold)]))
+        config.baseForegroundColor = .white
+        config.background.backgroundColor = UIColor.black.withAlphaComponent(0.45)
+        config.cornerStyle = .capsule
+        config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 8, bottom: 6, trailing: 10)
+        liveBadge.configuration = config
+        liveBadge.accessibilityLabel = "Play Live Photo"
+        liveBadge.isHidden = true
+        liveBadge.translatesAutoresizingMaskIntoConstraints = false
+        liveBadge.addAction(UIAction { [weak self] _ in self?.currentCell()?.toggleMotion() }, for: .touchUpInside)
+        view.addSubview(liveBadge)
+        let top = liveBadge.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8)
+        // Lower than the banner's resistance to being squashed, or it would give way instead.
+        top.priority = .defaultLow
+        NSLayoutConstraint.activate([
+            liveBadge.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            top
+        ])
+        liveBadgeBelowBanner.isActive = !expiredBanner.isHidden
+    }
+
+    private func motion(for stub: AssetStub) async throws -> LivePhotoMotion {
+        guard let asset = await asset(for: stub) else { throw VideoPlaybackProvider.PlaybackError.requestFailed }
+        let scale = view.window?.screen.scale ?? traitCollection.displayScale
+        let size = CGSize(width: view.bounds.width * scale, height: view.bounds.height * scale)
+        let motion = try await videoProvider.motion(for: asset, targetSize: size) { [env] in
+            try await env.remoteLibrary.livePhotoVideoID(for: $0)
+        }
+        videoProvider.prepareAudioSessionForMotion()
+        return motion
+    }
+
     // MARK: - Expired session
 
     /// Remote photos that are not already cached cannot load while the session is expired, and
@@ -267,6 +315,7 @@ final class ViewerPagerController: UIViewController {
             let wasExpired = !self.expiredBanner.isHidden
             let state = self.env.immichSession.state
             self.expiredBanner.isHidden = state != .expired
+            self.liveBadgeBelowBanner.isActive = !self.expiredBanner.isHidden
             // Pages that fell back to a thumbnail while expired would otherwise keep it until
             // they were paged away from and back.
             if wasExpired, case .signedIn = state {
@@ -287,6 +336,7 @@ final class ViewerPagerController: UIViewController {
     private func setChromeAlpha(_ alpha: CGFloat) {
         toolbar.alpha = alpha
         expiredBanner.alpha = alpha
+        liveBadge.alpha = alpha
     }
 
     private func toggleChrome() {
@@ -340,6 +390,7 @@ final class ViewerPagerController: UIViewController {
         let stub = items[currentIndex]
         toolbar.setRotationAvailable(env.photoActions.canRotate(stub.kind))
         toolbar.setEditAvailable(stub.kind != .video)
+        liveBadge.isHidden = stub.kind != .livePhoto
         currentCell()?.setChromeVisible(isChromeVisible, animated: false)
         currentCell()?.setCurrentPage(true)
         updateLiveTextState()
@@ -717,7 +768,7 @@ final class ViewerPagerController: UIViewController {
     private func removeInfoPanel() {
         guard let panel = infoPanel else { return }
         infoSettleID += 1
-        [panel.view, contentContainer, toolbar, expiredBanner].forEach { $0.layer.removeAllAnimations() }
+        [panel.view, contentContainer, toolbar, expiredBanner, liveBadge].forEach { $0.layer.removeAllAnimations() }
         setInfoProgress(0)
         panel.willMove(toParent: nil)
         panel.view.removeFromSuperview()
@@ -782,7 +833,7 @@ final class ViewerPagerController: UIViewController {
         infoModel?.holdsUpdates = true
         let offset = infoPanel.view.layer.presentation()?.affineTransform().ty
             ?? infoPanel.view.transform.ty
-        [infoPanel.view, contentContainer, toolbar, expiredBanner].forEach { $0.layer.removeAllAnimations() }
+        [infoPanel.view, contentContainer, toolbar, expiredBanner, liveBadge].forEach { $0.layer.removeAllAnimations() }
         setInfoProgress(infoLayout.progress(forPanelOffset: offset))
     }
 
@@ -871,6 +922,15 @@ extension ViewerPagerController: UICollectionViewDataSource {
                        loader: env.imageLoader,
                        toolbarInset: currentVideoControlInset)
         page.onSingleTap = { [weak self] in self?.toggleChrome() }
+        let stub = items[indexPath.item]
+        page.loadMotion = { [weak self] in
+            guard let self else { throw CancellationError() }
+            return try await self.motion(for: stub)
+        }
+        page.onMotionError = { [weak self] _ in
+            guard let self else { return }
+            Toast.show("This Live Photo couldn’t be played.", in: self.view)
+        }
         page.onLiveTextChange = { [weak self, weak page] in
             guard let self, let page, page === self.currentCell() else { return }
             self.updateLiveTextState()
@@ -968,8 +1028,6 @@ extension ViewerPagerController: ViewerTransitionDestination {
     /// so the viewer reads as black while the tile flies in rather than showing the photo at
     /// full size the instant it is presented.
     var transitionRevealViews: [UIView] {
-        expiredBanner.isHidden
-            ? [contentContainer, toolbar]
-            : [contentContainer, toolbar, expiredBanner]
+        [contentContainer, toolbar] + [expiredBanner, liveBadge].filter { !$0.isHidden }
     }
 }

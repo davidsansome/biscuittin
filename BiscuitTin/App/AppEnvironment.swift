@@ -107,7 +107,8 @@ final class AppEnvironment: ObservableObject {
         self.shareService = ShareService(timelineStore: timelineStore,
                                          resolver: resolver,
                                          remoteImages: remoteImages,
-                                         exporter: exporter)
+                                         exporter: exporter,
+                                         remoteLibrary: remoteLibrary)
         self.photoCopies = PhotoCopyService(resolver: resolver,
                                             exporter: exporter,
                                             remoteLibrary: remoteLibrary)

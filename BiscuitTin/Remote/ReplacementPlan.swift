@@ -1,5 +1,14 @@
 import Foundation
 
+/// Where a replacement still's Live Photo video comes from.
+enum ReplacementMotion {
+    /// Not a Live Photo any more, such as one with Live turned off in Photos.
+    case none
+    /// Whichever video the asset being replaced has, if any.
+    case serverCopy
+    case file(URL, filename: String)
+}
+
 /// Decisions for replacing a server asset's file, kept free of I/O so they can be tested.
 enum ReplacementPlan {
     /// Outside this, an offset is taken to be a bad `localDateTime` rather than a real zone.

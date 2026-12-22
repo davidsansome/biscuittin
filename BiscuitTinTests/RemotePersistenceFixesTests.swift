@@ -425,7 +425,7 @@ final class RemotePersistenceFixesTests: XCTestCase {
         try await service.finishReplacement(
             oldID: "same-1", newID: "same-1", newChecksumHex: "aa",
             isDuplicate: true, capture: (Date(), 0), record: rec,
-            localIdentifier: nil, localModifiedAt: nil, width: nil, height: nil
+            localIdentifier: nil, localModifiedAt: nil, width: nil, height: nil, livePhotoVideoID: nil
         )
 
         let updated = try await service.record(for: "same-1")

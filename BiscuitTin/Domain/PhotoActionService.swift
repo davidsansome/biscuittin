@@ -48,6 +48,10 @@ struct FreeUpSpacePlan {
     var count: Int { localIdentifiers.count }
     var isEmpty: Bool { localIdentifiers.isEmpty }
 
+    static func isFullyBackedUp(_ kind: MediaKind, hasServerMotion: Bool) -> Bool {
+        kind != .livePhoto || hasServerMotion
+    }
+
     var formattedBytes: String {
         AssetMetadata.formattedFileSize(reclaimableBytes)
     }
@@ -379,13 +383,16 @@ actor PhotoActionService {
     /// Candidates for reclaiming device storage: assets that verifiably exist on the server.
     ///
     /// The gate is deliberately strict — checksum-linked *and* recorded as uploaded. "Looks
-    /// similar" is never sufficient justification for deleting someone's only copy.
+    /// similar" is never sufficient justification for deleting someone's only copy. The checksum
+    /// covers a Live Photo's still alone, so its video is checked for separately.
     func freeUpSpacePlan() async -> FreeUpSpacePlan {
         guard let remoteLibrary else { return FreeUpSpacePlan() }
 
         let verified: [String]
+        let withServerMotion: Set<String>
         do {
             verified = try await remoteLibrary.locallyDeletableIdentifiers()
+            withServerMotion = try await remoteLibrary.localIdentifiersWithServerMotion()
         } catch {
             return FreeUpSpacePlan()
         }
@@ -393,7 +400,9 @@ actor PhotoActionService {
 
         let assets = resolver.resolve(verified)
         var plan = FreeUpSpacePlan()
-        for (identifier, asset) in assets {
+        for (identifier, asset) in assets
+        where FreeUpSpacePlan.isFullyBackedUp(MediaKind(asset),
+                                              hasServerMotion: withServerMotion.contains(identifier)) {
             plan.localIdentifiers.append(identifier)
             plan.reclaimableBytes += LocalAssetExporter.estimatedByteCount(for: asset)
         }

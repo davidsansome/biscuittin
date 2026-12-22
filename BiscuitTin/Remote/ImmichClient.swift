@@ -217,6 +217,8 @@ actor ImmichClient {
                            filename: String,
                            checksumHex: String,
                            isFavorite: Bool = false,
+                           isHidden: Bool = false,
+                           livePhotoVideoID: String? = nil,
                            bodyDirectory: URL = FileManager.default.temporaryDirectory)
     async throws -> (URLRequest, URL) {
         var request = try makeRequest(path: "/api/assets", method: "POST",
@@ -228,16 +230,22 @@ actor ImmichClient {
         request.setValue("multipart/form-data; boundary=\(boundary)",
                          forHTTPHeaderField: "Content-Type")
 
+        var fields = [
+            "deviceAssetId": deviceAssetId,
+            "deviceId": deviceId,
+            "fileCreatedAt": Immich.iso8601String(from: fileCreatedAt),
+            "fileModifiedAt": Immich.iso8601String(from: fileModifiedAt),
+            "isFavorite": isFavorite ? "true" : "false",
+            "filename": filename
+        ]
+        // A Live Photo's video. Without this it would show in the timeline as a video of its
+        // own until it was linked to its still.
+        if isHidden { fields["visibility"] = Immich.AssetVisibility.hidden.rawValue }
+        if let livePhotoVideoID { fields["livePhotoVideoId"] = livePhotoVideoID }
+
         let bodyURL = try MultipartBuilder.buildBody(
             boundary: boundary,
-            fields: [
-                "deviceAssetId": deviceAssetId,
-                "deviceId": deviceId,
-                "fileCreatedAt": Immich.iso8601String(from: fileCreatedAt),
-                "fileModifiedAt": Immich.iso8601String(from: fileModifiedAt),
-                "isFavorite": isFavorite ? "true" : "false",
-                "filename": filename
-            ],
+            fields: fields,
             fileField: "assetData",
             fileURL: fileURL,
             filename: filename,
@@ -256,7 +264,9 @@ actor ImmichClient {
                            filename: String,
                            deviceID: String,
                            fileCreatedAt: Date,
-                           fileModifiedAt: Date) async throws -> ReplacementUpload {
+                           fileModifiedAt: Date,
+                           isHidden: Bool = false,
+                           livePhotoVideoID: String? = nil) async throws -> ReplacementUpload {
         let checksum = try Self.sha1Hex(ofFileAt: fileURL)
         let (request, bodyURL) = try await makeUploadRequest(
             fileURL: fileURL,
@@ -266,7 +276,9 @@ actor ImmichClient {
             fileModifiedAt: fileModifiedAt,
             filename: filename,
             checksumHex: checksum,
-            isFavorite: false)
+            isFavorite: false,
+            isHidden: isHidden,
+            livePhotoVideoID: livePhotoVideoID)
         defer { try? FileManager.default.removeItem(at: bodyURL) }
 
         let data: Data
@@ -298,6 +310,18 @@ actor ImmichClient {
         var request = try makeRequest(path: "/api/assets/\(id)",
                                       method: "PUT",
                                       body: Update(dateTimeOriginal: value),
+                                      timeout: Self.metadataTimeout)
+        await applyCredential(to: &request)
+        _ = try await dataForRequest(request)
+    }
+
+    /// Pairs an uploaded video with its still, making the still a Live Photo. The server hides
+    /// the video from the timeline if it was not hidden already.
+    func linkLivePhoto(stillID: String, motionID: String) async throws {
+        struct Update: Encodable { let livePhotoVideoId: String }
+        var request = try makeRequest(path: "/api/assets/\(stillID)",
+                                      method: "PUT",
+                                      body: Update(livePhotoVideoId: motionID),
                                       timeout: Self.metadataTimeout)
         await applyCredential(to: &request)
         _ = try await dataForRequest(request)

@@ -1,5 +1,6 @@
 import Foundation
 import GRDB
+import Photos
 
 extension RemoteLibraryService {
 
@@ -35,19 +36,31 @@ extension RemoteLibraryService {
         try await client.downloadOriginal(id: immichID, to: downloaded)
         defer { try? FileManager.default.removeItem(at: downloaded) }
 
-        let rotated: URL
-        if turns == 2 {
-            let half = try await rotator.rotateRemoteOriginal(fileURL: downloaded, clockwise: true)
-            defer { try? FileManager.default.removeItem(at: half) }
-            rotated = try await rotator.rotateRemoteOriginal(fileURL: half, clockwise: true)
-        } else {
-            rotated = try await rotator.rotateRemoteOriginal(fileURL: downloaded, clockwise: turns == 1)
-        }
+        let rotated = try await Self.rotate(downloaded, turns: turns, rotator: rotator)
         defer { try? FileManager.default.removeItem(at: rotated) }
+
+        // A Live Photo's video turns with its still.
+        var motion = ReplacementMotion.serverCopy
+        if let motionID = try await client.assetInfo(id: immichID).livePhotoVideoId {
+            let video = try await downloadOriginal(immichID: motionID)
+            defer { try? FileManager.default.removeItem(at: video.fileURL) }
+            motion = .file(try await Self.rotate(video.fileURL, turns: turns, rotator: MotionRotator()),
+                           filename: video.filename)
+        }
+        defer { if case let .file(url, _) = motion { try? FileManager.default.removeItem(at: url) } }
 
         try await replaceRemoteFile(oldID: immichID, fileURL: rotated, exportedFilename: filename,
                                     record: record, localIdentifier: nil, localModifiedAt: nil,
-                                    width: nil, height: nil, swapDimensions: turns != 2)
+                                    width: nil, height: nil, swapDimensions: turns != 2, motion: motion)
+    }
+
+    private static func rotate(_ fileURL: URL, turns: Int, rotator: any AssetRotator) async throws -> URL {
+        guard turns == 2 else {
+            return try await rotator.rotateRemoteOriginal(fileURL: fileURL, clockwise: turns == 1)
+        }
+        let half = try await rotator.rotateRemoteOriginal(fileURL: fileURL, clockwise: true)
+        defer { try? FileManager.default.removeItem(at: half) }
+        return try await rotator.rotateRemoteOriginal(fileURL: half, clockwise: true)
     }
 
     /// Downloads an original to a temporary file the caller owns. Changes nothing on the server.
@@ -89,29 +102,49 @@ extension RemoteLibraryService {
     /// the top of the timeline.
     ///
     /// `localIdentifier` is set when `fileURL` is that local photo's current rendition.
+    ///
+    /// A replacement is a new asset, so it is a Live Photo only if it is given a video. That is
+    /// uploaded first, letting the new still arrive already paired: the old still, and the only
+    /// link to its video, are trashed straight after.
     func replaceRemoteFile(oldID: String, fileURL: URL, exportedFilename: String,
                            record: RemoteAssetRecord, localIdentifier: String?,
                            localModifiedAt: Date?, width: Int?, height: Int?,
-                           swapDimensions: Bool = true) async throws {
+                           swapDimensions: Bool = true,
+                           motion: ReplacementMotion = .serverCopy) async throws {
         let client = try makeClient()
         let old = try await client.assetInfo(id: oldID)
+        var record = record
+        record.livePhotoVideoID = old.livePhotoVideoId
         let capture = ReplacementPlan.captureTime(fileCreatedAt: old.fileCreatedAt,
                                                   localDateTime: old.localDateTime,
                                                   fallback: Date(timeIntervalSince1970: record.captureAt))
         let name = ReplacementPlan.filename(serverName: old.originalFileName ?? record.fileName,
                                             exportedName: exportedFilename)
+        let motionID: String?
+        switch motion {
+        case .none: motionID = nil
+        case .serverCopy: motionID = old.livePhotoVideoId
+        case let .file(url, filename):
+            motionID = try await uploadMotion(fileURL: url, filename: filename, capturedAt: capture.instant,
+                                              client: client)
+        }
         let upload = try await client.uploadReplacement(fileURL: fileURL,
                                                         filename: name,
                                                         deviceID: session.deviceID,
                                                         fileCreatedAt: capture.instant,
-                                                        fileModifiedAt: capture.instant)
+                                                        fileModifiedAt: capture.instant,
+                                                        livePhotoVideoID: motionID)
         do {
+            // A duplicate is an asset that existed already, so the upload's own fields were ignored.
+            if upload.isDuplicate, let motionID {
+                try await client.linkLivePhoto(stillID: upload.id, motionID: motionID)
+            }
             try await finishReplacement(oldID: oldID, newID: upload.id,
                                         newChecksumHex: upload.checksumHex,
                                         isDuplicate: upload.isDuplicate, capture: capture,
                                         record: record, localIdentifier: localIdentifier,
                                         localModifiedAt: localModifiedAt, width: width, height: height,
-                                        swapDimensions: swapDimensions)
+                                        swapDimensions: swapDimensions, livePhotoVideoID: motionID)
         } catch {
             // Cancellation included: the upload did happen.
             throw ReplacementIncomplete(newID: upload.id, newChecksumHex: upload.checksumHex,
@@ -125,7 +158,7 @@ extension RemoteLibraryService {
                            isDuplicate: Bool, capture: (instant: Date, offsetSeconds: Int),
                            record: RemoteAssetRecord, localIdentifier: String?,
                            localModifiedAt: Date?, width: Int?, height: Int?,
-                           swapDimensions: Bool = true) async throws {
+                           swapDimensions: Bool = true, livePhotoVideoID: String?) async throws {
         // `newID == oldID`: the server already holds these bytes as this very asset.
         if newID != oldID {
             let client = try makeClient()
@@ -144,7 +177,104 @@ extension RemoteLibraryService {
         try await repointAfterReplacement(oldID: oldID, newID: newID, newChecksumHex: newChecksumHex,
                                           record: record, localIdentifier: localIdentifier,
                                           localModifiedAt: localModifiedAt, width: width, height: height,
-                                          swapDimensions: swapDimensions)
+                                          swapDimensions: swapDimensions, livePhotoVideoID: livePhotoVideoID)
+    }
+
+    // MARK: - Live Photo videos (§23)
+
+    /// Uploads a Live Photo's video out of sight of the timeline, and returns its id.
+    private func uploadMotion(fileURL: URL, filename: String, capturedAt: Date,
+                              client: ImmichClient) async throws -> String {
+        let upload = try await client.uploadReplacement(fileURL: fileURL, filename: filename,
+                                                        deviceID: session.deviceID,
+                                                        fileCreatedAt: capturedAt, fileModifiedAt: capturedAt,
+                                                        isHidden: true)
+        if upload.isDuplicate { try await ensureLive(immichID: upload.id, client: client) }
+        return upload.id
+    }
+
+    /// Pairs a video already on the server with its still, there and in the cache.
+    func linkMotion(_ motionID: String, stillID: String, client: ImmichClient) async throws {
+        try await client.linkLivePhoto(stillID: stillID, motionID: motionID)
+        try await database.writer().write { db in
+            try db.execute(sql: "UPDATE remote_assets SET live_photo_video_id = ? WHERE immich_id = ?",
+                           arguments: [motionID, stillID])
+        }
+        changesContinuation.yield(.assets([stillID]))
+    }
+
+    /// Brings the server's video in line with this device's after a change that left the still
+    /// alone, such as trimming it in Photos.
+    func pushMotionIfChanged(of phAsset: PHAsset, stillID: String, client: ImmichClient) async throws {
+        let identifier = phAsset.localIdentifier
+        let still = try await client.assetInfo(id: stillID)
+        guard let current = still.livePhotoVideoId else {
+            // Nothing to replace. The backup queue sends it, on the user's terms for uploads.
+            try await database.writer().write { db in
+                if try MotionQueue.entry(db, identifier)?.state == .done { try MotionQueue.requeue(db, identifier) }
+            }
+            return
+        }
+        let export: LocalAssetExporter.Export
+        do {
+            export = try await exporter.exportMotion(asset: phAsset)
+        } catch LocalAssetExporter.ExportError.noResource {
+            return
+        }
+        defer { try? FileManager.default.removeItem(at: export.fileURL) }
+        guard try await client.assetInfo(id: current).checksumHex != export.sha1Hex else { return }
+
+        let motionID = try await uploadMotion(fileURL: export.fileURL, filename: export.filename,
+                                              capturedAt: export.createdAt, client: client)
+        try await linkMotion(motionID, stillID: stillID, client: client)
+        try await database.writer().write { db in
+            try Self.recordMotionReplacement(db, stillID: stillID, motionID: motionID, superseded: current)
+            try MotionQueue.markDone(db, identifier, motionID: motionID, now: Date())
+        }
+    }
+
+    /// Puts back pairings the server has undone.
+    ///
+    /// While reading an upload's metadata, the server pairs it with any asset carrying the same
+    /// Apple content identifier. PhotoKit gives an edit made on this device a new one, but
+    /// rotating a server-only photo copies the original's, so until the old pair is purged from
+    /// the trash the server can pick the outdated video for the new still.
+    func relinkSupersededMotions() async throws {
+        let undone = try await database.writer().read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT m.still_id, m.motion_id FROM motion_replacements m
+                JOIN remote_assets r ON r.immich_id = m.still_id
+                WHERE r.live_photo_video_id != m.motion_id
+                  AND r.live_photo_video_id IN (SELECT superseded_id FROM motion_replacements)
+                """).map { (still: $0["still_id"] as String, motion: $0["motion_id"] as String) }
+        }
+        guard !undone.isEmpty else { return }
+        let client = try makeClient()
+        for pair in undone {
+            try await linkMotion(pair.motion, stillID: pair.still, client: client)
+        }
+    }
+
+    private static func recordMotionReplacement(_ db: Database, stillID: String, motionID: String,
+                                                superseded: String) throws {
+        try db.execute(sql: """
+            INSERT INTO motion_replacements (still_id, motion_id, superseded_id) VALUES (?, ?, ?)
+            ON CONFLICT(still_id) DO UPDATE SET
+                motion_id = excluded.motion_id, superseded_id = excluded.superseded_id
+            """, arguments: [stillID, motionID, superseded])
+    }
+
+    /// The video behind a server Live Photo, the user's own or a partner's.
+    func livePhotoVideoID(for immichID: String) async throws -> String? {
+        let cached = try await database.writer().read { db in
+            try String.fetchOne(db, sql: """
+                SELECT live_photo_video_id FROM remote_assets WHERE immich_id = ? AND live_photo_video_id IS NOT NULL
+                UNION ALL
+                SELECT live_photo_video_id FROM partner_assets WHERE immich_id = ? AND live_photo_video_id IS NOT NULL
+                """, arguments: [immichID, immichID])
+        }
+        if let cached { return cached }
+        return try await makeClient().assetInfo(id: immichID).livePhotoVideoId
     }
 
     /// Swaps the replacement in for the old asset locally, so the grid updates without waiting
@@ -157,7 +287,7 @@ extension RemoteLibraryService {
     private func repointAfterReplacement(oldID: String, newID: String, newChecksumHex: String,
                                          record: RemoteAssetRecord, localIdentifier: String?,
                                          localModifiedAt: Date?, width: Int?, height: Int?,
-                                         swapDimensions: Bool) async throws {
+                                         swapDimensions: Bool, livePhotoVideoID: String?) async throws {
         let writer = try database.writer()
         try await writer.write { db in
             let linkedLocal = try localIdentifier ?? String.fetchOne(db, sql: """
@@ -178,6 +308,11 @@ extension RemoteLibraryService {
             } else {
                 replaced.width = width ?? record.width
                 replaced.height = height ?? record.height
+            }
+            replaced.livePhotoVideoID = livePhotoVideoID
+            if let livePhotoVideoID, let superseded = record.livePhotoVideoID, superseded != livePhotoVideoID {
+                try Self.recordMotionReplacement(db, stillID: newID, motionID: livePhotoVideoID,
+                                                 superseded: superseded)
             }
             replaced.isTrashed = false
             replaced.updatedAt = Date().timeIntervalSince1970
@@ -208,6 +343,9 @@ extension RemoteLibraryService {
                         retry_count = 0, next_attempt_at = 0, last_error = NULL
                     WHERE local_identifier = ?
                     """, arguments: [newChecksumHex, localModifiedAt?.timeIntervalSince1970, localIdentifier])
+                if let livePhotoVideoID {
+                    try MotionQueue.markDone(db, localIdentifier, motionID: livePhotoVideoID, now: Date())
+                }
             }
         }
         // Every rotation and pending-edit retry ends here.

@@ -24,6 +24,12 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         /// The asset's modification date when its original was exported, to catch an edit
         /// made while the upload was in flight (`SyncEngine.queueReconcileIfEdited`).
         let modifiedBeforeExport: Date?
+        /// Set for the video half of a Live Photo. Optional because tickets written by earlier
+        /// versions lack it.
+        var isMotion: Bool? = nil
+
+        /// A Live Photo's two halves share a local identifier but are separate uploads.
+        var key: String { (isMotion == true ? "motion:" : "") + localIdentifier }
     }
 
     struct Outcome: Sendable {
@@ -106,7 +112,7 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         var merged: [Ticket] = []
         merged.reserveCapacity(primary.count + secondary.count)
         for ticket in primary + secondary {
-            if seen.insert(ticket.localIdentifier).inserted {
+            if seen.insert(ticket.key).inserted {
                 merged.append(ticket)
             }
         }

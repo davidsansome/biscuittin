@@ -16,6 +16,29 @@ final class ZoomablePhotoView: UIScrollView {
     var onZoomedIn: (() -> Void)?
     /// Fires when Live Text's highlight mode or text selection changes.
     var onLiveTextChange: (() -> Void)?
+    /// Fires with true when a press on a Live Photo begins and false when it ends.
+    var onMotionPress: ((Bool) -> Void)?
+
+    /// Turns on press-and-hold playback. VisionKit's own long press, which lifts the subject out
+    /// of a photo, gives way to it; selecting text by long press still works.
+    var isLivePhoto = false {
+        didSet {
+            motionPressGesture.isEnabled = isLivePhoto
+            liveTextInteraction?.preferredInteractionTypes = isLivePhoto ? .automaticTextOnly : .automatic
+        }
+    }
+
+    /// Laid over the photo and kept in step with it through zooming.
+    var motionView: UIView? {
+        didSet {
+            guard motionView !== oldValue else { return }
+            oldValue?.removeFromSuperview()
+            guard let motionView else { return }
+            motionView.frame = imageView.frame
+            insertSubview(motionView, aboveSubview: imageView)
+        }
+    }
+    private let motionPressGesture = UILongPressGestureRecognizer()
 
     /// Lives on the zooming view so highlights and selection track the photo through a pinch.
     /// Nil where the device cannot run text recognition.
@@ -68,6 +91,12 @@ final class ZoomablePhotoView: UIScrollView {
         singleTapGesture.delegate = gestureDelegate
         singleTapGesture.require(toFail: doubleTapGesture)
         addGestureRecognizer(singleTapGesture)
+
+        motionPressGesture.addTarget(self, action: #selector(handleMotionPress(_:)))
+        motionPressGesture.minimumPressDuration = 0.25
+        motionPressGesture.isEnabled = false
+        motionPressGesture.delegate = gestureDelegate
+        addGestureRecognizer(motionPressGesture)
 
         if let liveTextInteraction {
             liveTextInteraction.preferredInteractionTypes = .automatic
@@ -230,6 +259,7 @@ final class ZoomablePhotoView: UIScrollView {
         let vertical = max(0, bounds.height - imageView.frame.height) / 2
         let horizontal = max(0, bounds.width - imageView.frame.width) / 2
         contentInset = UIEdgeInsets(top: vertical, left: horizontal, bottom: vertical, right: horizontal)
+        motionView?.frame = imageView.frame
     }
 
     // MARK: - Carrying the view of the photo across a rendition swap
@@ -284,6 +314,21 @@ final class ZoomablePhotoView: UIScrollView {
                 && liveTextInteraction.hasInteractiveItem(at: point))
     }
 
+    private func shouldYieldPressToLiveText(at point: CGPoint) -> Bool {
+        guard let liveTextInteraction, liveTextInteraction.analysis != nil else { return false }
+        return liveTextInteraction.hasActiveTextSelection
+            || liveTextInteraction.hasText(at: point)
+            || liveTextInteraction.hasInteractiveItem(at: point)
+    }
+
+    @objc private func handleMotionPress(_ gesture: UILongPressGestureRecognizer) {
+        switch gesture.state {
+        case .began: onMotionPress?(true)
+        case .ended, .cancelled, .failed: onMotionPress?(false)
+        default: break
+        }
+    }
+
     @objc private func handleSingleTap() {
         onSingleTap?()
     }
@@ -322,7 +367,23 @@ final class ZoomablePhotoView: UIScrollView {
                 return !owner.shouldYieldSingleTapToLiveText(
                     at: gestureRecognizer.location(in: owner.imageView))
             }
+            if gestureRecognizer === owner.motionPressGesture {
+                let point = gestureRecognizer.location(in: owner.imageView)
+                return owner.imageView.bounds.contains(point) && !owner.shouldYieldPressToLiveText(at: point)
+            }
             return true
+        }
+
+        /// Long presses VisionKit puts on the same photo need not keep motion from playing:
+        /// `gestureRecognizerShouldBegin` already leaves text to them.
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool {
+            guard let owner, gestureRecognizer === owner.motionPressGesture, let otherView = other.view else {
+                return false
+            }
+            return other is UILongPressGestureRecognizer && otherView.isDescendant(of: owner.imageView)
         }
 
         func gestureRecognizer(

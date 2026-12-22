@@ -29,6 +29,8 @@ enum SyncScope: Equatable {
 /// duplicates and are marked backed up without transferring a byte.
 ///
 /// Uploads run on a background `URLSession` so they survive app suspension (D12).
+///
+/// A Live Photo's video follows its still as an upload of its own (`MotionQueue`, §23).
 actor SyncEngine {
 
     static let backgroundTaskIdentifier = "dev.biscuittin.sync"
@@ -44,6 +46,7 @@ actor SyncEngine {
     /// completion, so one at a time slows to a crawl. The byte bound caps disk use, since every
     /// queued body is a full copy of its original; one upload is always allowed, however large.
     private static let maxQueuedUploads = 8
+    private static let motionBatchSize = 50
     private static let maxQueuedBytes: Int64 = 1 << 30
 
     private let database: AppDatabase
@@ -337,10 +340,12 @@ actor SyncEngine {
         let inFlight = await uploader.inFlightTickets()
         uploadsInFlight = inFlight.count
         updateRateTicker()
-        let live = Set(inFlight.map(\.localIdentifier))
+        let live = Set(inFlight.filter { $0.isMotion != true }.map(\.localIdentifier))
+        let liveMotions = Set(inFlight.filter { $0.isMotion == true }.map(\.localIdentifier))
 
         if let writer = try? database.writer() {
             try? await writer.write { db in
+                try MotionQueue.releaseOrphans(db, live: liveMotions)
                 let uploading = try String.fetchAll(db, sql: "SELECT local_identifier FROM backup_state WHERE state = ?",
                                                     arguments: [BackupStateRecord.State.uploading.rawValue])
                 for identifier in uploading where !live.contains(identifier) {
@@ -561,13 +566,12 @@ actor SyncEngine {
         let room = Self.maxQueuedUploads - inFlight.count
         guard room > 0 else { return 0 }
         var queuedBytes = inFlight.reduce(Int64(0)) { $0 + $1.byteCount }
-        let live = Set(inFlight.map(\.localIdentifier))
+        let live = Set(inFlight.map(\.key))
 
         let writer = try database.writer()
         let pending = try await writer.read { db in
             try BackupQueue.uploadCandidates(db, now: Date(), limit: room)
         }
-        guard !pending.isEmpty else { return 0 }
 
         var queued = 0
         let assets = freshAssets(pending)
@@ -586,7 +590,148 @@ actor SyncEngine {
             }
             await publishStatus(uploading: true)
         }
+
+        // Live Photo videos take whatever room the stills leave. More are looked at than fit,
+        // because the server turns out to have some of them already.
+        guard queued < room else { return queued }
+        let motions = try await writer.write { db in
+            try MotionQueue.settleFromCache(db)
+            return try MotionQueue.candidates(db, now: Date(), limit: Self.motionBatchSize)
+        }
+        let motionAssets = freshAssets(motions)
+        for identifier in motions where !live.contains("motion:" + identifier) {
+            try Task.checkCancellation()
+            guard queued < room, networkWait == nil, !isServerPaused else { break }
+            guard queuedBytes < Self.maxQueuedBytes || (queued == 0 && inFlight.isEmpty) else { break }
+            guard let asset = motionAssets[identifier], MediaKind(asset) == .livePhoto else {
+                // Deleted, or no longer a Live Photo. The scan adds it back if that changes.
+                try await writer.write { db in try MotionQueue.forget(db, identifier) }
+                continue
+            }
+            if let bytes = try await enqueueMotion(asset: asset, identifier: identifier, client: client) {
+                queued += 1
+                queuedBytes += bytes
+            }
+            await publishStatus(uploading: true)
+        }
         return queued
+    }
+
+    /// Queues a Live Photo's video, unless the server turns out to have one for it already.
+    /// Returns the video's size once queued; `recordMotion` links it when it lands. Throws only
+    /// for trouble that every other video would meet too, such as an unreachable server.
+    private func enqueueMotion(asset: PHAsset, identifier: String, client: ImmichClient) async throws -> Int64? {
+        do {
+            let writer = try database.writer()
+            guard let stillID = try await remoteLibrary.immichID(forLocalIdentifier: identifier) else { return nil }
+            if let motionID = try await writer.read({ db in try MotionQueue.entry(db, identifier)?.motionID }) {
+                try await linkMotion(motionID, stillID: stillID, identifier: identifier, client: client)
+                return nil
+            }
+
+            // Asked rather than read from the cache, which `settleFromCache` has already tried:
+            // the still may have been paired since the last sync, by the official app or by
+            // the server itself.
+            let still = try await client.assetInfo(id: stillID)
+            if still.livePhotoVideoId != nil {
+                try await writer.write { db in
+                    try MotionQueue.markDone(db, identifier, motionID: nil, now: Date())
+                }
+                return nil
+            }
+            guard still.isTrashed != true else { throw ImmichError.rejected("The photo is in Immich’s trash.") }
+
+            guard try await writer.write({ db in try MotionQueue.markUploading(db, identifier, now: Date()) })
+            else { return nil }
+            let modifiedBeforeExport = asset.modificationDate
+            let export = try await exporter.exportMotion(asset: asset)
+            defer { try? FileManager.default.removeItem(at: export.fileURL) }
+            return try await enqueue(export, identifier: identifier, deviceAssetID: identifier + "/motion",
+                                     isMotion: true, modifiedBeforeExport: modifiedBeforeExport, client: client)
+        } catch LocalAssetExporter.ExportError.noResource {
+            await updateMotion { db in
+                try MotionQueue.markUnavailable(db, identifier, error: "This Live Photo has no video.", now: Date())
+            }
+        } catch {
+            if await settleMotionFailure(identifier, error: error) != .item { throw error }
+        }
+        return nil
+    }
+
+    private func updateMotion(_ change: @escaping @Sendable (Database) throws -> Void) async {
+        do {
+            try await database.writer().write { db in try change(db) }
+        } catch {
+            Log.sync.error("Couldn't update a Live Photo's backup state: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Pairs a video on the server with its still. The video's id is stored first, so an
+    /// interruption here costs another link request rather than another upload.
+    private func linkMotion(_ motionID: String, stillID: String, identifier: String,
+                            client: ImmichClient) async throws {
+        await updateMotion { db in try MotionQueue.markOwed(db, identifier, motionID: motionID, now: Date()) }
+        do {
+            try await remoteLibrary.linkMotion(motionID, stillID: stillID, client: client)
+        } catch where RetryPolicy.kind(of: error) == .item {
+            // The server may no longer have that video; start over from the file.
+            await updateMotion { db in try MotionQueue.markOwed(db, identifier, motionID: nil, now: Date()) }
+            throw error
+        }
+        await updateMotion { db in try MotionQueue.markDone(db, identifier, motionID: motionID, now: Date()) }
+    }
+
+    /// The video's half of `settleFailure`.
+    @discardableResult
+    private func settleMotionFailure(_ identifier: String, error: Error) async -> RetryPolicy.FailureKind {
+        var kind = RetryPolicy.kind(of: error)
+        if networkWait != nil, kind == .item { kind = .transient }
+        switch kind {
+        case .transient, .authentication:
+            await updateMotion { db in
+                try MotionQueue.markOwed(db, identifier, motionID: try MotionQueue.entry(db, identifier)?.motionID,
+                                         now: Date())
+            }
+            if kind == .authentication { session.markExpired() }
+        case .item:
+            let cap = RetryPolicy.isPhotoKitError(error) ? BackupQueue.persistentFailureThreshold : nil
+            let message = error.localizedDescription
+            await updateMotion { db in
+                try MotionQueue.recordFailure(db, identifier, error: message, now: Date(), unavailableAfter: cap)
+            }
+        }
+        return kind
+    }
+
+    /// Records a video that reached the server, and links it to its still.
+    private func recordMotion(_ response: Immich.UploadResponse?, ticket: BackgroundUploader.Ticket) async {
+        let identifier = ticket.localIdentifier
+        do {
+            let writer = try database.writer()
+            // An edit made meanwhile may have sent its own video with its new still. This one
+            // is out of date then, and must not be linked over it.
+            guard try await writer.read({ db in try MotionQueue.entry(db, identifier)?.state }) == .uploading
+            else { return }
+            guard let motionID = response?.id,
+                  let stillID = try await remoteLibrary.immichID(forLocalIdentifier: identifier) else {
+                // Uploading it again reports the id of the copy the server already has.
+                await updateMotion { db in try MotionQueue.markOwed(db, identifier, motionID: response?.id, now: Date()) }
+                return
+            }
+            let client = try makeClient()
+            if Self.needsTrashCheck(response) {
+                try await remoteLibrary.ensureLive(immichID: motionID, client: client)
+            }
+            try await linkMotion(motionID, stillID: stillID, identifier: identifier, client: client)
+            await queueReconcileIfEdited(identifier: identifier, immichID: stillID,
+                                         since: ticket.modifiedBeforeExport)
+            serverPause.reset()
+            clearServerPause()
+            Log.sync.info("Uploaded \(ticket.filename, privacy: .public) (\(ticket.byteCount) bytes)")
+        } catch {
+            Log.sync.error("Couldn't link \(ticket.filename, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            await settleMotionFailure(identifier, error: error)
+        }
     }
 
     /// Exports the original, writes its multipart body and queues it. Returns the original's
@@ -598,39 +743,8 @@ actor SyncEngine {
             let modifiedBeforeExport = asset.modificationDate
             let export = try await exporter.export(asset: asset)
             defer { try? FileManager.default.removeItem(at: export.fileURL) }
-
-            let (unrestricted, bodyURL) = try await client.makeUploadRequest(
-                fileURL: export.fileURL,
-                deviceAssetId: identifier,
-                deviceId: session.deviceID,
-                fileCreatedAt: export.createdAt,
-                fileModifiedAt: export.modifiedAt,
-                filename: export.filename,
-                checksumHex: export.sha1Hex,
-                bodyDirectory: BackgroundUploader.bodyDirectory)
-            // Per request as well as checked between items: a switch from Wi-Fi to mobile data
-            // can happen while the transfer waits in the daemon.
-            var request = unrestricted
-            request.allowsExpensiveNetworkAccess = allowsCellular
-
-            let ticket = BackgroundUploader.Ticket(localIdentifier: identifier,
-                                                   checksumHex: export.sha1Hex,
-                                                   filename: export.filename,
-                                                   byteCount: export.byteCount,
-                                                   bodyFilename: bodyURL.lastPathComponent,
-                                                   modifiedBeforeExport: modifiedBeforeExport)
-            let uploadServerURL = session.baseURL
-            let uploadStartedAt = ContinuousClock.now
-            do {
-                try uploader.enqueue(request, bodyURL: bodyURL, ticket: ticket)
-            } catch {
-                try? FileManager.default.removeItem(at: bodyURL)
-                throw error
-            }
-            enqueuedUploads[identifier] = (uploadServerURL, uploadStartedAt)
-            uploadsInFlight += 1
-            updateRateTicker()
-            return export.byteCount
+            return try await enqueue(export, identifier: identifier, deviceAssetID: identifier,
+                                     isMotion: false, modifiedBeforeExport: modifiedBeforeExport, client: client)
         } catch {
             if case LocalAssetExporter.ExportError.noResource = error {
                 try? await mark(identifier, state: .ineligible, error: error.userMessage)
@@ -641,15 +755,57 @@ actor SyncEngine {
         return nil
     }
 
+    /// Writes an exported file's multipart body and hands it to the upload daemon.
+    private func enqueue(_ export: LocalAssetExporter.Export, identifier: String, deviceAssetID: String,
+                         isMotion: Bool, modifiedBeforeExport: Date?, client: ImmichClient) async throws -> Int64 {
+        let (unrestricted, bodyURL) = try await client.makeUploadRequest(
+            fileURL: export.fileURL,
+            deviceAssetId: deviceAssetID,
+            deviceId: session.deviceID,
+            fileCreatedAt: export.createdAt,
+            fileModifiedAt: export.modifiedAt,
+            filename: export.filename,
+            checksumHex: export.sha1Hex,
+            isHidden: isMotion,
+            bodyDirectory: BackgroundUploader.bodyDirectory)
+        // Per request as well as checked between items: a switch from Wi-Fi to mobile data
+        // can happen while the transfer waits in the daemon.
+        var request = unrestricted
+        request.allowsExpensiveNetworkAccess = allowsCellular
+
+        let ticket = BackgroundUploader.Ticket(localIdentifier: identifier,
+                                               checksumHex: export.sha1Hex,
+                                               filename: export.filename,
+                                               byteCount: export.byteCount,
+                                               bodyFilename: bodyURL.lastPathComponent,
+                                               modifiedBeforeExport: modifiedBeforeExport,
+                                               isMotion: isMotion ? true : nil)
+        let uploadServerURL = session.baseURL
+        let uploadStartedAt = ContinuousClock.now
+        do {
+            try uploader.enqueue(request, bodyURL: bodyURL, ticket: ticket)
+        } catch {
+            try? FileManager.default.removeItem(at: bodyURL)
+            throw error
+        }
+        enqueuedUploads[ticket.key] = (uploadServerURL, uploadStartedAt)
+        uploadsInFlight += 1
+        updateRateTicker()
+        return export.byteCount
+    }
+
     /// Records how one upload ended. Runs in whichever process hears of it, which may be one
     /// iOS launched in the background for the purpose, long after the upload was queued.
     func record(_ outcome: BackgroundUploader.Outcome) async {
         let ticket = outcome.ticket
         let identifier = ticket.localIdentifier
 
-        let enqueued = enqueuedUploads.removeValue(forKey: identifier)
+        let enqueued = enqueuedUploads.removeValue(forKey: ticket.key)
         var refill = true
         switch outcome.result {
+        case let .success(response) where ticket.isMotion == true:
+            onServerReachable?()
+            await recordMotion(response, ticket: ticket)
         case let .success(response):
             onServerReachable?()
             do {
@@ -700,7 +856,9 @@ actor SyncEngine {
             if ImmichReachabilityStore.isUnreachableError(error), let enqueued {
                 onServerUnreachable?(enqueued.serverURL, enqueued.startedAt)
             }
-            let kind = await settleFailure(identifier, error: error)
+            let kind = ticket.isMotion == true
+                ? await settleMotionFailure(identifier, error: error)
+                : await settleFailure(identifier, error: error)
             let cancelled = (error as? URLError)?.code == .cancelled
             if cancelled || NetworkMonitor.isConnectivityError(error) || networkWait != nil {
                 // Resumes as soon as the network allows.

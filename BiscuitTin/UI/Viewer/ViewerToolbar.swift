@@ -118,7 +118,6 @@ final class ViewerToolbar: UIView {
         gradientLayer.frame = bounds
     }
 
-    /// Rotation is images-only until M9 ships the video and Live Photo rotators (D10).
     func setRotationAvailable(_ available: Bool) {
         [rotateLeftButton, rotateRightButton].forEach {
             $0.isEnabled = available

@@ -2,6 +2,14 @@ import Foundation
 import Photos
 import AVFoundation
 
+/// Something that can play a Live Photo's motion.
+enum LivePhotoMotion {
+    /// On this device, where PhotoKit supplies the pair.
+    case livePhoto(PHLivePhoto)
+    /// On the server, whose video is streamed by itself.
+    case video(AVPlayerItem)
+}
+
 /// Supplies `AVPlayerItem`s for video pages in the viewer (DESIGN.md §10.1).
 ///
 /// Local facets come from PhotoKit; remote-only assets stream from Immich's `/video/playback`
@@ -39,6 +47,46 @@ final class VideoPlaybackProvider: @unchecked Sendable {
         }
         guard let immichID = asset.immichID else { throw PlaybackError.requestFailed }
         return try await remotePlayerItem(immichID: immichID)
+    }
+
+    /// - Parameters:
+    ///   - targetSize: the size the photo is shown at, in pixels.
+    ///   - remoteVideoID: finds the server's video for a Live Photo that is not on this device.
+    func motion(for asset: Asset, targetSize: CGSize,
+                remoteVideoID: (_ immichID: String) async throws -> String?) async throws -> LivePhotoMotion {
+        if let localIdentifier = asset.localIdentifier,
+           let phAsset = resolver.resolve(localIdentifier) {
+            return .livePhoto(try await livePhoto(for: phAsset, targetSize: targetSize))
+        }
+        guard let immichID = asset.immichID, let videoID = try await remoteVideoID(immichID) else {
+            throw PlaybackError.requestFailed
+        }
+        return .video(try await remotePlayerItem(immichID: videoID))
+    }
+
+    private func livePhoto(for phAsset: PHAsset, targetSize: CGSize) async throws -> PHLivePhoto {
+        let box = CancellableRequestBox<PHImageRequestID>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let options = PHLivePhotoRequestOptions()
+                options.isNetworkAccessAllowed = true
+                // One callback, with the video included.
+                options.deliveryMode = .highQualityFormat
+                let requestID = PHImageManager.default().requestLivePhoto(
+                    for: phAsset, targetSize: targetSize, contentMode: .aspectFit, options: options) { livePhoto, info in
+                    if let livePhoto {
+                        continuation.resume(returning: livePhoto)
+                    } else {
+                        let cancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
+                        continuation.resume(throwing: cancelled ? CancellationError() as Error
+                                                                : PlaybackError.requestFailed)
+                    }
+                }
+                box.store(requestID) { PHImageManager.default().cancelImageRequest($0) }
+            }
+        } onCancel: {
+            box.cancel { PHImageManager.default().cancelImageRequest($0) }
+        }
     }
 
     private func remotePlayerItem(immichID: String) async throws -> AVPlayerItem {
@@ -88,6 +136,11 @@ final class VideoPlaybackProvider: @unchecked Sendable {
         } onCancel: {
             box.cancel { PHImageManager.default().cancelImageRequest($0) }
         }
+    }
+
+    /// A Live Photo's sound is incidental: it obeys the silent switch and leaves music playing.
+    func prepareAudioSessionForMotion() {
+        try? AVAudioSession.sharedInstance().setCategory(.ambient)
     }
 
     /// Configures the shared audio session for playback. Called lazily on first play so the

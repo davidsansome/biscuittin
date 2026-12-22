@@ -33,9 +33,25 @@ final class LocalAssetExporter: @unchecked Sendable {
     /// gets uploaded.
     func export(asset: PHAsset) async throws -> Export {
         guard let resource = Self.primaryResource(for: asset) else { throw ExportError.noResource }
+        return try await export(resource, of: asset, filename: resource.originalFilename)
+    }
 
+    /// The video half of a Live Photo, named after its still as the pair is on a camera roll.
+    func exportMotion(asset: PHAsset) async throws -> Export {
+        guard let resource = Self.motionResource(for: asset) else { throw ExportError.noResource }
+        return try await export(resource, of: asset, filename: Self.motionFilename(
+            still: Self.primaryResource(for: asset)?.originalFilename, motion: resource.originalFilename))
+    }
+
+    static func motionFilename(still: String?, motion: String) -> String {
+        guard let still, !still.isEmpty else { return motion }
+        let ext = (motion as NSString).pathExtension
+        return (still as NSString).deletingPathExtension + "." + (ext.isEmpty ? "mov" : ext)
+    }
+
+    private func export(_ resource: PHAssetResource, of asset: PHAsset, filename: String) async throws -> Export {
         let destination = FileManager.default.temporaryDirectory
-            .appendingPathComponent("upload-\(UUID().uuidString)-\(resource.originalFilename)")
+            .appendingPathComponent("upload-\(UUID().uuidString)-\(filename)")
 
         let options = PHAssetResourceRequestOptions()
         options.isNetworkAccessAllowed = true   // fetch iCloud originals
@@ -103,7 +119,7 @@ final class LocalAssetExporter: @unchecked Sendable {
         let digest = hasher.finalize()
         return Export(fileURL: destination,
                       sha1Hex: digest.map { String(format: "%02x", $0) }.joined(),
-                      filename: resource.originalFilename,
+                      filename: filename,
                       createdAt: asset.creationDate ?? Date(),
                       modifiedAt: asset.modificationDate ?? asset.creationDate ?? Date(),
                       byteCount: byteCount)
@@ -151,9 +167,17 @@ final class LocalAssetExporter: @unchecked Sendable {
         return resources.first
     }
 
+    /// A Live Photo's video, the edited version when one exists. Nil for anything else.
+    static func motionResource(for asset: PHAsset) -> PHAssetResource? {
+        guard asset.mediaSubtypes.contains(.photoLive) else { return nil }
+        let resources = PHAssetResource.assetResources(for: asset)
+        return resources.first { $0.type == .fullSizePairedVideo }
+            ?? resources.first { $0.type == .pairedVideo }
+    }
+
     static func estimatedByteCount(for asset: PHAsset) -> Int64 {
-        guard let resource = primaryResource(for: asset),
-              let size = resource.value(forKey: "fileSize") as? Int64 else { return 0 }
-        return size
+        [primaryResource(for: asset), motionResource(for: asset)]
+            .compactMap { $0?.value(forKey: "fileSize") as? Int64 }
+            .reduce(0, +)
     }
 }

@@ -12,6 +12,7 @@ final class AssetCell: UICollectionViewCell {
     private var durationLabel: UILabel?
     private var scrimView: GradientView?
     private var cloudBadge: UIImageView?
+    private var liveBadge: UIImageView?
     private var selectionOverlay: UIView?
     private var checkmark: UIImageView?
 
@@ -47,6 +48,7 @@ final class AssetCell: UICollectionViewCell {
         contentView.alpha = 1
         setVideoChrome(visible: false, duration: 0)
         cloudBadge?.isHidden = true
+        liveBadge?.isHidden = true
         setSelected(false)
     }
 
@@ -61,6 +63,7 @@ final class AssetCell: UICollectionViewCell {
 
         setVideoChrome(visible: stub.kind == .video, duration: stub.durationSeconds)
         setCloudBadge(visible: showsCloudBadge && stub.isRemoteOnly)
+        setLiveBadge(visible: stub.kind == .livePhoto)
         setSelected(isSelected)
 
         token = loader.requestImage(for: stub,
@@ -107,21 +110,37 @@ final class AssetCell: UICollectionViewCell {
     private func setCloudBadge(visible: Bool) {
         guard visible else { cloudBadge?.isHidden = true; return }
         if cloudBadge == nil {
-            let badge = UIImageView(image: UIImage(systemName: "icloud.fill"))
-            badge.tintColor = UIColor.white.withAlphaComponent(0.9)
-            badge.translatesAutoresizingMaskIntoConstraints = false
-            badge.layer.shadowColor = UIColor.black.cgColor
-            badge.layer.shadowOpacity = 0.4
-            badge.layer.shadowRadius = 2
-            badge.layer.shadowOffset = .zero
-            contentView.addSubview(badge)
+            let badge = addBadge("icloud.fill")
             NSLayoutConstraint.activate([
-                badge.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 4),
                 badge.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -4)
             ])
             cloudBadge = badge
         }
         cloudBadge?.isHidden = false
+    }
+
+    private func setLiveBadge(visible: Bool) {
+        guard visible else { liveBadge?.isHidden = true; return }
+        if liveBadge == nil {
+            let badge = addBadge("livephoto")
+            badge.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 4).isActive = true
+            liveBadge = badge
+        }
+        liveBadge?.isHidden = false
+    }
+
+    /// A white symbol along the tile's top edge; the caller pins it to a side.
+    private func addBadge(_ symbol: String) -> UIImageView {
+        let badge = UIImageView(image: UIImage(systemName: symbol))
+        badge.tintColor = UIColor.white.withAlphaComponent(0.9)
+        badge.translatesAutoresizingMaskIntoConstraints = false
+        badge.layer.shadowColor = UIColor.black.cgColor
+        badge.layer.shadowOpacity = 0.4
+        badge.layer.shadowRadius = 2
+        badge.layer.shadowOffset = .zero
+        contentView.addSubview(badge)
+        badge.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 4).isActive = true
+        return badge
     }
 
     private func setVideoChrome(visible: Bool, duration: Float) {

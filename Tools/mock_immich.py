@@ -20,7 +20,12 @@ tell the two directions apart. `--partners N` changes how many partners share
 with the user (0 hides the feature).
 
 `/video/playback` serves a real H.264 clip for the synthetic video, honouring
-HTTP range requests the way AVPlayer issues them. The clip is made with ffmpeg
+HTTP range requests the way AVPlayer issues them.
+Live Photos follow the real server (v3.1.0 and v4.0.1 sources): the video is a `hidden`
+asset the still names in `livePhotoVideoId`, set by the upload's own field or a later PUT.
+Uploads whose files carry the same Apple content identifier are also paired by the server
+itself, with whichever match it finds first, even a trashed one. `remote-asset-01` is a
+Live Photo from the start. The playback clip is made with ffmpeg
 at startup, or taken from `--video FILE`.
 
 OAuth is off by default, as on a stock server. `--oauth` turns it on and serves
@@ -162,6 +167,13 @@ def build_assets():
                 "description": None,
             },
         })
+    # A Live Photo: the hidden video comes as an asset of its own.
+    motion = dict(assets[5], id="remote-asset-90", originalFileName="immich-01.mov",
+                  checksum=base64.b64encode(hashlib.sha1(b"mock-motion").digest()).decode(),
+                  visibility="hidden", duration=3000,
+                  **{k: assets[1][k] for k in ("fileCreatedAt", "fileModifiedAt", "localDateTime")})
+    assets[1]["livePhotoVideoId"] = motion["id"]
+    assets.append(motion)
     return assets
 
 
@@ -184,7 +196,8 @@ def sync_lines(types):
                 "fileModifiedAt": asset["fileModifiedAt"], "createdAt": asset["updatedAt"],
                 "localDateTime": asset["localDateTime"], "duration": asset["duration"],
                 "type": asset["type"], "deletedAt": TRASHED_AT.get(asset["id"]), "isFavorite": False,
-                "visibility": "timeline", "livePhotoVideoId": None, "stackId": None,
+                "visibility": asset.get("visibility", "timeline"),
+                "livePhotoVideoId": asset["livePhotoVideoId"], "stackId": None,
                 "libraryId": None, "width": asset["width"], "height": asset["height"],
                 "isEdited": False}})
         for asset_id, seq in sorted(PURGED.items(), key=lambda item: item[1]):
@@ -333,6 +346,29 @@ def find_asset(asset_id):
         return UPLOADED_ASSETS[asset_id]
     partners = [a for partner_id, _, _ in PARTNERS[:PARTNER_COUNT] for a in build_partner_assets(partner_id, 18)]
     return next((a for a in ASSETS + partners if a["id"] == asset_id), None)
+
+
+def link_live_photo(still, motion):
+    still["livePhotoVideoId"] = motion["id"]
+    motion["visibility"] = "hidden"
+    touch(still["id"])
+    touch(motion["id"])
+    print(f"  LIVE PHOTO {still['id']} -> {motion['id']}", flush=True)
+
+
+def pair_by_identifier(asset, data):
+    """MetadataService.linkLivePhotos: pairs with the first asset sharing the identifier."""
+    match = re.search(rb"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}", data)
+    if not match:
+        return
+    asset["contentIdentifier"] = match.group(0).decode()
+    other = next((a for a in UPLOADED_ASSETS.values()
+                  if a is not asset and a["type"] != asset["type"]
+                  and a.get("contentIdentifier") == asset["contentIdentifier"]), None)
+    if other is None:
+        return
+    print("  paired by content identifier:", flush=True)
+    link_live_photo(*((other, asset) if asset["type"] == "VIDEO" else (asset, other)))
 
 
 def checksum_hex(asset):
@@ -510,6 +546,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(404, {"message": "Asset not found"})
                 # Synthetic assets, a partner's included, have no file; any picture will do.
                 index = int(asset_id.split("-")[-1])
+                if (find_asset(asset_id) or {}).get("type") == "VIDEO":
+                    with open(VIDEO_PATH, "rb") as f:
+                        return self._send(200, f.read(), content_type="application/octet-stream")
                 data = solid_png(1200, 800, COLOURS[index % len(COLOURS)])
             return self._send(200, data, content_type="application/octet-stream")
 
@@ -683,9 +722,14 @@ class Handler(BaseHTTPRequestHandler):
                 "isTrashed": False,
                 "isOffline": False,
                 "livePhotoVideoId": None,
+                "visibility": fields.get("visibility", "timeline"),
                 "exifInfo": None,
             }
             touch(new_id)
+            motion = find_asset(fields.get("livePhotoVideoId", ""))
+            if motion is not None:
+                link_live_photo(UPLOADED_ASSETS[new_id], motion)
+            pair_by_identifier(UPLOADED_ASSETS[new_id], data)
             UPLOADED_DATA[new_id] = data
             if SAVE_UPLOADS and filename:
                 with open(os.path.join(SAVE_UPLOADS, f"{new_id}-{filename}"), "wb") as f:
@@ -717,7 +761,7 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw or b"{}")
             page = body.get("page", 1)
             # Single page is enough for the fixture set; nextPage null ends the loop.
-            items = ASSETS if page == 1 else []
+            items = [a for a in ASSETS if a.get("visibility") != "hidden"] if page == 1 else []
             return self._send(200, {
                 "assets": {
                     "items": items,
@@ -742,7 +786,13 @@ class Handler(BaseHTTPRequestHandler):
         asset = find_asset(path.split("/")[-1])
         if asset is None:
             return self._send(404, {"message": "Asset not found"})
-        original = json.loads(raw or b"{}").get("dateTimeOriginal")
+        update = json.loads(raw or b"{}")
+        if update.get("livePhotoVideoId"):
+            motion = find_asset(update["livePhotoVideoId"])
+            if motion is None or motion["type"] != "VIDEO":
+                return self._send(400, {"message": "Live photo video not found"})
+            link_live_photo(asset, motion)
+        original = update.get("dateTimeOriginal")
         if original:
             moment = datetime.fromisoformat(original.replace("Z", "+00:00"))
             asset["fileCreatedAt"] = iso_z(moment)

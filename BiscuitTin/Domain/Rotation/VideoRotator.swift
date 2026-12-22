@@ -44,7 +44,10 @@ struct VideoRotator: AssetRotator {
         return (.mov, "mov")
     }
 
-    private func rotate(asset: AVAsset, clockwise: Bool, outputType: UTType) async throws -> URL {
+    /// - Parameter keepsTimedMetadata: carries timed metadata tracks over too. A Live Photo's
+    ///   video marks the moment its still was taken in one.
+    fileprivate func rotate(asset: AVAsset, clockwise: Bool, outputType: UTType,
+                            keepsTimedMetadata: Bool = false) async throws -> URL {
         let tracks = try await asset.loadTracks(withMediaType: .video)
         guard let videoTrack = tracks.first else { throw RotationError.missingImageSource }
 
@@ -79,6 +82,15 @@ struct VideoRotator: AssetRotator {
             try? compositionAudio.insertTimeRange(insertRange, of: audioTrack, at: .zero)
         }
 
+        if keepsTimedMetadata {
+            for track in (try? await asset.loadTracks(withMediaType: .metadata)) ?? [] {
+                guard let copy = composition.addMutableTrack(
+                    withMediaType: .metadata, preferredTrackID: kCMPersistentTrackID_Invalid) else { continue }
+                let trackRange = (try? await track.load(.timeRange)) ?? range
+                try? copy.insertTimeRange(trackRange, of: track, at: trackRange.start)
+            }
+        }
+
         // Passthrough preset: streams are copied, only the container's transform changes, so a
         // multi-gigabyte video rotates in roughly file-copy time with no quality loss.
         guard let passthrough = AVAssetExportSession(asset: composition,
@@ -104,6 +116,21 @@ struct VideoRotator: AssetRotator {
             throw error
         }
         return outputURL
+    }
+}
+
+/// Rotates the video half of a Live Photo downloaded from the server (§23).
+struct MotionRotator: AssetRotator {
+    let supportedKind: MediaKind = .video
+
+    func rotateLocal(input: PHContentEditingInput, clockwise: Bool, outputType: UTType) async throws -> URL {
+        throw RotationError.unsupportedMediaKind(.livePhoto)
+    }
+
+    func rotateRemoteOriginal(fileURL: URL, clockwise: Bool) async throws -> URL {
+        let type = UTType(filenameExtension: fileURL.pathExtension.lowercased()) ?? .quickTimeMovie
+        return try await VideoRotator().rotate(asset: AVURLAsset(url: fileURL), clockwise: clockwise,
+                                               outputType: type, keepsTimedMetadata: true)
     }
 }
 

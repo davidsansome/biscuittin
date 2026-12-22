@@ -62,9 +62,7 @@ Core surfaces:
 - Downloading remote originals for permanent offline storage (beyond caches).
 - Edits other than 90° rotation. (Crop, straighten, light and colour adjustments and resized
   copies were added on 2026-12-22 — §13.5.)
-- Live Photo motion playback — Live Photos are displayed as still images in v1
-  (they are tracked as a distinct media kind from day one, see D3, so motion
-  playback and rotation can be added without model changes).
+- Live Photo motion playback. (Added on 2026-12-22, with backup of the motion — §23.)
 
 ---
 
@@ -77,7 +75,7 @@ downstream assumes them as written.
 |---|----------|--------|--------------------------|
 | **D1** | Minimum iOS version | **iOS 26.0** (was 17.0; raised 2026-10-17) | `BGContinuedProcessingTask` for a user-started backup that survives leaving the app (§12) needs 26.0. Swift Concurrency and SwiftUI maturity came with 17.0 already. |
 | **D2** | UI framework | **SwiftUI app shell; UIKit (`UICollectionView`, custom pager) for the grid and viewer**, bridged via `UIViewControllerRepresentable` | LazyVGrid degrades with 100k items, custom pinch-relayout, and custom transitions. UIKit compositional layout + diffable data source is the proven path. Settings/Info/simple chrome stay SwiftUI. |
-| **D3** | Media types | **Images, videos, and Live Photos are distinct media kinds from day one** (`MediaKind` enum on every stub; Live Photo pairing tracked in the schema). All appear in the grid and sync in v1. Live Photos display/sync as stills in v1; videos play in the viewer. | Modeling the three kinds now (rather than a bool) is what lets M9 rotation and future Live Photo motion land without touching the domain model, DB schema, or timeline. |
+| **D3** | Media types | **Images, videos, and Live Photos are distinct media kinds from day one** (`MediaKind` enum on every stub; Live Photo pairing tracked in the schema). All appear in the grid and sync in v1. Live Photos displayed and synced as stills until 2026-12-22 (§23); videos play in the viewer. | Modeling the three kinds now (rather than a bool) is what lets M9 rotation and future Live Photo motion land without touching the domain model, DB schema, or timeline. |
 | **D4** | Local persistence | **GRDB (SQLite) via SPM** for the remote-asset cache and sync state | We need fast bulk upserts (10k+ rows/sync page), date-bucket GROUP BY queries, and background-thread writes. GRDB is deterministic and testable. Alternative: SwiftData — simpler but weaker for bulk sync workloads and background writing. This is the app's only third-party dependency. |
 | **D5** | Unified asset identity | Every displayed asset is an `Asset` with up to two **facets**: a local facet (PHAsset `localIdentifier`) and a remote facet (Immich asset UUID). Facets are linked by **SHA-1 checksum** (Immich's native checksum), with `(deviceId, deviceAssetId)` as a secondary match. | Checksum is the only identity Immich guarantees across upload paths. The link table is persisted so matching is done once, not per-launch. |
 | **D6** | Timeline construction | **In-memory merged index** of lightweight `AssetStub` structs (~56 bytes each) sorted by capture date desc, bucketed on demand by day/week/month, published as immutable snapshots. Two additions for performance: **(a)** the index is **persisted as a boot cache** and loaded before anything else at launch (D19); **(b)** library/sync changes are applied **incrementally** to the index, not by full rebuild (D20) — full rebuild remains as the reconciliation fallback. | 200k stubs ≈ 12 MB — acceptable. If profiling shows problems at extreme sizes, the `TimelineStore` API is designed so a windowed implementation can replace the in-memory one without touching the UI. |
@@ -922,7 +920,8 @@ for the previews, for saving, for each frame of a Live Photo and for Resize, so 
 - The server's copy is then replaced with the new rendition in the background, through the same
   path and retry queue as rotation (D22).
 - Photos that are only on the server, or that iOS won't let the app change, have no original on
-  the device to go back to. Done saves a new photo, and the screen says so when it opens.
+  the device to go back to. Done saves a new photo, and the screen says so when it opens. For a
+  server-only Live Photo that new photo is a still; the original keeps its motion.
 - A partner's photo (§22) opens on Resize alone, with no tab bar.
 
 **Crop**: drag the frame's edges and corners, pinch or drag the photo behind it. The frame always
@@ -1450,7 +1449,85 @@ assumptions (AGENTS.md).
 
 ---
 
+## 23. Live Photos
+
+Added 2026-12-22. A Live Photo is a still and a short video sharing an Apple content identifier.
+Immich stores two assets: the still, whose `livePhotoVideoId` names the video, and the video, with
+`visibility: hidden`. Only the still reaches the timeline.
+
+### 23.1 Backup and repair
+
+Every Live Photo in the library has a row in `live_photo_motion` (`MotionQueue`), filled by the
+library scan. Once a photo's still is on the server, its video goes through the same background
+`URLSession` under the same mobile-data rule, uploaded hidden, then linked with
+`PUT /api/assets/{still}`.
+
+- **Still first, then video.** The official app sends the video first and names it in the still's
+  upload. Doing it this way round means a photo is never held up by its video, and that photos
+  backed up as stills by earlier versions are repaired by exactly the same path.
+- **The link is always an explicit PUT.** The server ignores the form fields of an upload whose
+  checksum it already has.
+- `motion_id` is stored before linking, so an interruption there costs a request, not an upload.
+- The server is asked before a video is exported: the official app may have paired it already.
+- An owed video counts as an item waiting in the backup status, once its still is done.
+
+### 23.2 Free Up Space
+
+Checksums cover the still alone, so a Live Photo also needs its server copy to have a video before
+the local one may be deleted. The reclaimable size includes the videos.
+
+### 23.3 Rotation and edits
+
+A replacement is a new server asset (D10), so it has to be given a video or it stops being a Live
+Photo. `replaceRemoteFile` uploads the video first and names it in the still's upload, because the
+old still is trashed straight after. For a photo on this device it is PhotoKit's rendered video;
+for a server-only one the video is downloaded and its track transform turned, keeping the
+timed-metadata track that marks the still's moment. A change to the video alone, such as a trim in
+Photos, uploads and re-links only the video. Turning Live off in Photos drops it.
+
+**The server can undo a pairing.** While reading metadata it pairs an asset with any other that
+has the same content identifier, trashed ones included. An edit made on the device gets a new
+identifier from PhotoKit, but a server-only rotation copies the old one, so the new still can be
+given the unrotated video. `motion_replacements` remembers what each video superseded, and the
+check after every sync links the right one again.
+
+### 23.4 Viewer, grid and sharing
+
+- Press and hold to play, or tap the Live badge, which VoiceOver can also reach. Nothing is
+  fetched until then. Local photos use `PHLivePhotoView`; server ones, partners' included,
+  stream the video over the still. The sound obeys the silent switch.
+- A press on recognised text selects it as before (D25). Subject lifting is off for Live Photos,
+  because it uses the same press.
+- The grid shows the Live symbol at a tile's top left.
+- The share sheet gives a `PHLivePhoto` to Save Image, Messages and AirDrop, and the still's file
+  to everything else. A pair whose identifiers don't match, such as an Android motion photo's,
+  is shared as a still.
+
+### 23.5 Not built
+
+- Bounce, Loop and Long Exposure, which only play their normal motion.
+- A second local copy of a photo whose still is byte-identical to one already backed up gets no
+  link of its own, so its video is not uploaded. Free Up Space never offers it.
+
+---
+
 ## 21. Implementation Log
+
+### Live Photos (2026-12-22)
+
+§23 describes the design. The server's behaviour was read from Immich's v3.1.0 and v4.0.1 source.
+
+- **Free Up Space could delete the only copy of a Live Photo's video**, because a still's checksum
+  was taken as proof that the whole photo was backed up.
+- **Checked in the simulator against `Tools/mock_immich.py`:** backup of new Live Photos; repair of
+  stills already on the server; killing the app with videos in flight; rotating a local and a
+  server-only Live Photo, including the server choosing the outdated video; playback of both;
+  pressing on text and off it; and Save Image from the share sheet, which saved a pair.
+  `PhotoLibraryEditTests` checks that both halves exported after a real PhotoKit edit still pair.
+- **Tried on a phone against a real server** by the app's owner, who reported it working. Which
+  cases that covered was not recorded.
+- **Not specifically checked:** iCloud-only originals, a partner's motion, Messages and AirDrop.
+  The mock was extended for this change, so it cannot falsify what was assumed about the server.
 
 ### Crop, Adjust and Resize (2026-12-22)
 

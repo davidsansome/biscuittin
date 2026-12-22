@@ -243,6 +243,30 @@ final class AppDatabase: @unchecked Sendable {
             try db.execute(sql: "UPDATE pending_edits SET retry_count = 0")
         }
 
+        migrator.registerMigration("v8-live-photo-motion") { db in
+            // One row per Live Photo on this device, tracking its video's own upload (§23).
+            // Filled by the library scan, so photos backed up as stills before this existed
+            // are queued the same way as new ones.
+            try db.create(table: "live_photo_motion") { t in
+                t.primaryKey("local_identifier", .text)
+                t.column("state", .text).notNull()
+                // The video's own server id, once it has one.
+                t.column("motion_id", .text)
+                t.column("retry_count", .integer).notNull().defaults(to: 0)
+                t.column("next_attempt_at", .double).notNull().defaults(to: 0)
+                t.column("last_error", .text)
+                t.column("updated_at", .double).notNull()
+            }
+            // Videos swapped out by an edit or rotation. The server can pair a still with any video that
+            // carries the same Apple content identifier, so it may pick the outdated one again;
+            // see `RemoteLibraryService.relinkSupersededMotions`.
+            try db.create(table: "motion_replacements") { t in
+                t.primaryKey("still_id", .text)
+                t.column("motion_id", .text).notNull()
+                t.column("superseded_id", .text).notNull()
+            }
+        }
+
         return migrator
     }
 }

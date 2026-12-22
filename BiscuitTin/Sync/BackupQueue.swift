@@ -24,12 +24,14 @@ enum BackupQueue {
             """, arguments: [deduped, failed, now.timeIntervalSince1970, limit])
     }
 
-    /// What a run can still act on now: pending, deduped, uploading, and failed rows that are due.
+    /// What a run can still act on now: pending, deduped, uploading, and failed rows that are
+    /// due, plus Live Photo videos.
     static func actionableCount(_ db: Database, now: Date) throws -> Int {
-        try Int.fetchOne(db, sql: """
+        let stills = try Int.fetchOne(db, sql: """
             SELECT COUNT(*) FROM backup_state
             WHERE state IN (?, ?, ?) OR (state = ? AND next_attempt_at <= ?)
             """, arguments: [pending, deduped, uploading, failed, now.timeIntervalSince1970]) ?? 0
+        return try stills + MotionQueue.actionableCount(db, now: now)
     }
 
     static func recordFailure(_ db: Database, identifier: String, error: String, now: Date,
@@ -60,6 +62,7 @@ enum BackupQueue {
             SET state = ?, retry_count = 0, next_attempt_at = 0, last_error = NULL
             WHERE state IN (?, ?)
             """, arguments: [pending, failed, ineligible])
+        try MotionQueue.resetFailures(db)
     }
 
     static func counts(_ db: Database) throws -> (remaining: Int, failed: Int, retrying: Int) {
@@ -72,7 +75,9 @@ enum BackupQueue {
         let persistent = try Int.fetchOne(db, sql: """
             SELECT COUNT(*) FROM backup_state WHERE state = ? AND retry_count >= ?
             """, arguments: [failed, persistentFailureThreshold]) ?? 0
-        return (remaining, persistent, failedTotal - persistent)
+        let motions = try MotionQueue.counts(db)
+        return (remaining + motions.remaining, persistent + motions.failed,
+                failedTotal - persistent + motions.retrying)
     }
 
     // MARK: - Library scan
@@ -101,6 +106,7 @@ enum BackupQueue {
         }
         let uploaded = BackupStateRecord.State.uploaded.rawValue
         var result = ScanResult()
+        try MotionQueue.noteLivePhotos(db, rows.filter { $0.kind == .livePhoto }.map(\.identifier), now: now)
 
         for row in rows {
             guard let existing = known[row.identifier] else {
@@ -145,6 +151,7 @@ enum BackupQueue {
                         retry_count = 0, next_attempt_at = 0, last_error = NULL
                     WHERE local_identifier = ?
                     """, arguments: [pending, row.identifier])
+                try MotionQueue.requeue(db, row.identifier)
                 result.requeued.append(row.identifier)
             }
         }

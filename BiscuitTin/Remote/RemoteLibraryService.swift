@@ -679,6 +679,18 @@ actor RemoteLibraryService {
         }
     }
 
+    /// Local photos whose server copy has a Live Photo video. A Live Photo missing from this
+    /// has its video only on this device, so its local copy must be kept (§23).
+    func localIdentifiersWithServerMotion() throws -> Set<String> {
+        try database.writer().read { db in
+            try Set(String.fetchAll(db, sql: """
+                SELECT l.local_identifier FROM facet_links l
+                JOIN remote_assets r ON r.immich_id = l.immich_id
+                WHERE l.local_identifier IS NOT NULL AND r.live_photo_video_id IS NOT NULL
+                """))
+        }
+    }
+
     /// The Immich id paired with a local asset, when one is known.
     func immichID(forLocalIdentifier localIdentifier: String) throws -> String? {
         try database.writer().read { db in
@@ -741,6 +753,8 @@ actor RemoteLibraryService {
                              BackupStateRecord.State.uploaded.rawValue,
                              BackupStateRecord.State.uploading.rawValue,
                              BackupStateRecord.State.failed.rawValue])
+        try db.execute(sql: "DELETE FROM motion_replacements")
+        try MotionQueue.requeue(db)
     }
 
     /// Drops every cached server asset, all partner data, and the server half of every link.
