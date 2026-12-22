@@ -76,6 +76,63 @@ final class ViewerUITests: XCTestCase {
         XCTAssertNil(ViewerPagerController.indexAfterRemoving(0, currentIndex: 0, remainingCount: 0))
     }
 
+    func testVerticalDragDirection() {
+        XCTAssertEqual(ViewerPagerController.verticalDrag(for: CGPoint(x: 50, y: -300)), .up)
+        XCTAssertEqual(ViewerPagerController.verticalDrag(for: CGPoint(x: -50, y: 300)), .down)
+        // Mostly horizontal, or exactly diagonal: paging keeps the gesture.
+        XCTAssertNil(ViewerPagerController.verticalDrag(for: CGPoint(x: 300, y: -50)))
+        XCTAssertNil(ViewerPagerController.verticalDrag(for: CGPoint(x: 300, y: -300)))
+    }
+
+    private func imageFrame(_ frame: CGRect, at progress: CGFloat, layout: InfoPanelLayout,
+                            in bounds: CGSize) -> CGRect {
+        let toCentre = CGAffineTransform(translationX: -bounds.width / 2, y: -bounds.height / 2)
+        return frame.applying(toCentre
+            .concatenating(layout.imageTransform(at: progress))
+            .concatenating(toCentre.inverted()))
+    }
+
+    func testInfoPanelLayoutPutsPhotoAtTopWithPanelBelow() {
+        let bounds = CGSize(width: 400, height: 800)
+        let landscape = CGRect(x: 0, y: 250, width: 400, height: 300)
+        let portrait = CGRect(x: 0, y: 0, width: 400, height: 800)
+        for frame in [landscape, portrait] {
+            let layout = InfoPanelLayout(bounds: bounds, imageFrame: frame)
+            XCTAssertEqual(layout.imageTransform(at: 0), .identity)
+            XCTAssertEqual(layout.openTop + layout.panelOffset(at: 0), bounds.height)
+
+            let open = imageFrame(frame, at: 1, layout: layout, in: bounds)
+            XCTAssertEqual(open.minY, 0, accuracy: 0.01)
+            XCTAssertEqual(open.midX, bounds.width / 2, accuracy: 0.01)
+            XCTAssertEqual(open.maxY, layout.openTop, accuracy: 0.01)
+
+            // The panel never covers the photo on the way.
+            for progress in stride(from: CGFloat(0), through: 1, by: 0.1) {
+                XCTAssertLessThanOrEqual(
+                    imageFrame(frame, at: progress, layout: layout, in: bounds).maxY,
+                    layout.openTop + layout.panelOffset(at: progress) + 0.01)
+            }
+        }
+    }
+
+    func testInfoPanelProgressTracksPanelOffset() {
+        let layout = InfoPanelLayout(bounds: CGSize(width: 400, height: 800),
+                                     imageFrame: CGRect(x: 0, y: 250, width: 400, height: 300))
+        XCTAssertEqual(layout.progress(forPanelOffset: layout.panelOffset(at: 0.4)), 0.4, accuracy: 0.001)
+        XCTAssertEqual(layout.progress(forPanelOffset: 5000), 0)
+        XCTAssertEqual(layout.progress(forPanelOffset: -10), 1)
+    }
+
+    func testInfoPanelSettling() {
+        // A short slow drag falls back; a flick or a longer drag goes through.
+        XCTAssertFalse(InfoPanelLayout.settlesOpen(progress: 0.1, velocity: 0, startedOpen: false))
+        XCTAssertTrue(InfoPanelLayout.settlesOpen(progress: 0.1, velocity: 2, startedOpen: false))
+        XCTAssertTrue(InfoPanelLayout.settlesOpen(progress: 0.4, velocity: 0, startedOpen: false))
+        XCTAssertTrue(InfoPanelLayout.settlesOpen(progress: 0.9, velocity: 0, startedOpen: true))
+        XCTAssertFalse(InfoPanelLayout.settlesOpen(progress: 0.9, velocity: -2, startedOpen: true))
+        XCTAssertFalse(InfoPanelLayout.settlesOpen(progress: 0.5, velocity: 0, startedOpen: true))
+    }
+
     func testDoubleTapTakesPriorityOverImageViewTapsButNotLongPress() {
         let view = ZoomablePhotoView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
         view.layoutIfNeeded()

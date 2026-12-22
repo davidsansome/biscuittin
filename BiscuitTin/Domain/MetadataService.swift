@@ -8,8 +8,7 @@ import CoreLocation
 ///
 /// EXIF is read through `PHContentEditingInput`'s file URL and `CGImageSource`, which parses
 /// only the metadata headers — decoding a 48-megapixel image just to read its aperture would
-/// violate §14 P3. Everything here is async and off the main thread; the sheet renders the
-/// stub-derived subset first and swaps this in when it arrives.
+/// violate §14 P3. Everything here is async and off the main thread.
 final class MetadataService: @unchecked Sendable {
     private let resolver: PHAssetResolver
 
@@ -17,25 +16,28 @@ final class MetadataService: @unchecked Sendable {
         self.resolver = resolver
     }
 
-    func metadata(for asset: Asset) async -> AssetMetadata {
+    /// `isComplete` is false when the original is only in iCloud and `allowsNetwork` ruled out
+    /// downloading it, which leaves out whatever is read from the file itself.
+    func metadata(for asset: Asset,
+                  allowsNetwork: Bool) async -> (metadata: AssetMetadata, isComplete: Bool) {
         var metadata = AssetMetadata(stub: asset.stub)
+        var isComplete = true
 
         if let localIdentifier = asset.localIdentifier,
            let phAsset = resolver.resolve(localIdentifier) {
-            await enrich(&metadata, from: phAsset)
+            isComplete = await enrich(&metadata, from: phAsset, allowsNetwork: allowsNetwork)
         }
         // M5: fall back to the cached Immich `exif_json` for remote-only assets, and let
         // local values win per-field when both facets exist.
 
-        if let coordinate = metadata.coordinate {
-            metadata.placeName = await placeName(for: coordinate)
-        }
-        return metadata
+        return (metadata, isComplete)
     }
 
     // MARK: - PhotoKit
 
-    private func enrich(_ metadata: inout AssetMetadata, from phAsset: PHAsset) async {
+    private func enrich(_ metadata: inout AssetMetadata,
+                        from phAsset: PHAsset,
+                        allowsNetwork: Bool) async -> Bool {
         metadata.captureDate = phAsset.creationDate ?? metadata.captureDate
         metadata.pixelSize = CGSize(width: phAsset.pixelWidth, height: phAsset.pixelHeight)
         if phAsset.mediaType == .video {
@@ -54,18 +56,21 @@ final class MetadataService: @unchecked Sendable {
 
         switch phAsset.mediaType {
         case .video:
-            await enrichFromVideo(&metadata, phAsset: phAsset)
+            return await enrichFromVideo(&metadata, phAsset: phAsset, allowsNetwork: allowsNetwork)
         default:
-            await enrichFromImageProperties(&metadata, phAsset: phAsset)
+            return await enrichFromImageProperties(&metadata, phAsset: phAsset,
+                                                   allowsNetwork: allowsNetwork)
         }
     }
 
     /// Reads EXIF/TIFF/GPS dictionaries without decoding pixel data.
-    private func enrichFromImageProperties(_ metadata: inout AssetMetadata, phAsset: PHAsset) async {
-        guard let url = await fullSizeImageURL(for: phAsset),
+    private func enrichFromImageProperties(_ metadata: inout AssetMetadata,
+                                           phAsset: PHAsset,
+                                           allowsNetwork: Bool) async -> Bool {
+        guard let url = await fullSizeImageURL(for: phAsset, allowsNetwork: allowsNetwork),
               let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        else { return }
+        else { return false }
 
         if let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] {
             metadata.lensModel = exif[kCGImagePropertyExifLensModel] as? String
@@ -95,10 +100,13 @@ final class MetadataService: @unchecked Sendable {
                 ? CGSize(width: height, height: width)
                 : CGSize(width: width, height: height)
         }
+        return true
     }
 
-    private func enrichFromVideo(_ metadata: inout AssetMetadata, phAsset: PHAsset) async {
-        guard let avAsset = await avAsset(for: phAsset) else { return }
+    private func enrichFromVideo(_ metadata: inout AssetMetadata,
+                                 phAsset: PHAsset,
+                                 allowsNetwork: Bool) async -> Bool {
+        guard let avAsset = await avAsset(for: phAsset, allowsNetwork: allowsNetwork) else { return false }
 
         if let duration = try? await avAsset.load(.duration) {
             metadata.durationSeconds = CMTimeGetSeconds(duration)
@@ -121,16 +129,17 @@ final class MetadataService: @unchecked Sendable {
                 metadata.cameraMake = try? await item.load(.stringValue)
             }
         }
+        return true
     }
 
     // MARK: - PhotoKit async bridges
 
-    private func fullSizeImageURL(for phAsset: PHAsset) async -> URL? {
+    private func fullSizeImageURL(for phAsset: PHAsset, allowsNetwork: Bool) async -> URL? {
         let box = CancellableRequestBox<PHContentEditingInputRequestID>()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 let options = PHContentEditingInputRequestOptions()
-                options.isNetworkAccessAllowed = true
+                options.isNetworkAccessAllowed = allowsNetwork
                 let requestID = phAsset.requestContentEditingInput(with: options) { input, _ in
                     continuation.resume(returning: input?.fullSizeImageURL)
                 }
@@ -141,12 +150,12 @@ final class MetadataService: @unchecked Sendable {
         }
     }
 
-    private func avAsset(for phAsset: PHAsset) async -> AVAsset? {
+    private func avAsset(for phAsset: PHAsset, allowsNetwork: Bool) async -> AVAsset? {
         let box = CancellableRequestBox<PHImageRequestID>()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 let options = PHVideoRequestOptions()
-                options.isNetworkAccessAllowed = true
+                options.isNetworkAccessAllowed = allowsNetwork
                 options.deliveryMode = .fastFormat
                 let requestID = PHImageManager.default().requestAVAsset(forVideo: phAsset, options: options) { asset, _, _ in
                     continuation.resume(returning: asset)
@@ -160,7 +169,7 @@ final class MetadataService: @unchecked Sendable {
 
     // MARK: - Reverse geocoding (no location permission required for EXIF coordinates)
 
-    private func placeName(for coordinate: CLLocationCoordinate2D) async -> String? {
+    func placeName(for coordinate: CLLocationCoordinate2D) async -> String? {
         let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
         let geocoder = CLGeocoder()
         guard let placemark = try? await geocoder.reverseGeocodeLocation(location).first else {

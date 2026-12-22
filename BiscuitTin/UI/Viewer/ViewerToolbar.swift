@@ -4,8 +4,8 @@ import UIKit
 ///
 /// Semi-transparent with a vertical gradient — fully clear at the top, ~55 % black at the
 /// bottom — so it reads over any photo without hiding it. Back sits on the left; Live Text (only
-/// on photos with text in them), rotate left, rotate right, delete, share and info are grouped
-/// on the right.
+/// on photos with text in them), rotate left, rotate right, delete and share are grouped on the
+/// right. Info has no button: it opens by swiping up on the page.
 final class ViewerToolbar: UIView {
 
     var onBack: (() -> Void)?
@@ -14,6 +14,7 @@ final class ViewerToolbar: UIView {
     var onRotateRight: (() -> Void)?
     var onDelete: (() -> Void)?
     var onShare: (() -> Void)?
+    /// VoiceOver's route to the info sheet, which is otherwise only reachable by swiping up.
     var onInfo: (() -> Void)?
 
     private let gradientLayer = CAGradientLayer()
@@ -23,7 +24,6 @@ final class ViewerToolbar: UIView {
     private let rotateRightButton = UIButton(type: .system)
     private let deleteButton = UIButton(type: .system)
     let shareButton = UIButton(type: .system)
-    private let infoButton = UIButton(type: .system)
     private let rightStack = UIStackView()
 
     /// Height of the control row, excluding the safe-area inset the gradient extends through.
@@ -52,8 +52,13 @@ final class ViewerToolbar: UIView {
                   accessibilityLabel: "Delete")
         configure(shareButton, systemName: "square.and.arrow.up", action: #selector(shareTapped),
                   accessibilityLabel: "Share")
-        configure(infoButton, systemName: "info.circle", action: #selector(infoTapped),
-                  accessibilityLabel: "Info")
+        shareButton.accessibilityCustomActions = [
+            UIAccessibilityCustomAction(name: "Show info") { [weak self] _ in
+                guard let onInfo = self?.onInfo else { return false }
+                onInfo()
+                return true
+            }
+        ]
 
         rightStack.axis = .horizontal
         rightStack.spacing = 4
@@ -61,7 +66,7 @@ final class ViewerToolbar: UIView {
         rightStack.translatesAutoresizingMaskIntoConstraints = false
         // Live Text first: it appears and disappears per photo, and at the leading end of a
         // trailing-pinned stack that moves nothing else.
-        [liveTextButton, rotateLeftButton, rotateRightButton, deleteButton, shareButton, infoButton]
+        [liveTextButton, rotateLeftButton, rotateRightButton, deleteButton, shareButton]
             .forEach(rightStack.addArrangedSubview)
 
         addSubview(backButton)
@@ -136,7 +141,7 @@ final class ViewerToolbar: UIView {
     /// transparent to taps so the chrome toggle keeps working there.
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
         for control in [backButton, liveTextButton, rotateLeftButton, rotateRightButton, deleteButton,
-                        shareButton, infoButton]
+                        shareButton]
         where control.isEnabled && !control.isHidden && control.frame.contains(convert(point, to: control.superview)) {
             return true
         }
@@ -149,5 +154,4 @@ final class ViewerToolbar: UIView {
     @objc private func rotateRightTapped() { onRotateRight?() }
     @objc private func deleteTapped() { onDelete?() }
     @objc private func shareTapped() { onShare?() }
-    @objc private func infoTapped() { onInfo?() }
 }

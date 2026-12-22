@@ -87,6 +87,17 @@ final class ViewerPageCell: UICollectionViewCell {
         stub?.kind == .video ? nil : photoView.imageView
     }
 
+    /// Where the photo or video itself sits within the page, excluding the black around it.
+    var contentFrame: CGRect {
+        if !rotationOverlay.isHidden, rotationOverlay.image != nil { return rotationOverlay.frame }
+        if stub?.kind != .video, photoView.imageView.image != nil {
+            return photoView.convert(photoView.imageView.frame, to: contentView)
+        }
+        guard let stub else { return contentView.bounds }
+        return Self.aspectFitRect(for: CGSize(width: Int(stub.pixelWidth), height: Int(stub.pixelHeight)),
+                                  in: contentView.bounds)
+    }
+
     func configure(stub: AssetStub, loader: ImageLoader, toolbarInset: CGFloat) {
         self.stub = stub
         self.loader = loader

@@ -105,8 +105,9 @@ The flow, with approximate phone points (iPad positions differ; measure them fro
    ≈ 395,85). Pan with a `touch_path` drag and zoom with a two-finger `touch2_path` spread,
    until one trip fills the map and the grid below shows only its photos. That was the Alps
    (15 photos) on the phone and Iceland (13) on the iPad.
-4. **Details** (`p_info`): tap a landscape photo in the map's grid, tap ⓘ, then swipe up inside
-   the sheet. Capture when Camera and Location are showing and the filename is scrolled away.
+4. **Details** (`p_info`): tap a landscape photo in the map's grid, swipe up on it to open the
+   info sheet, then swipe up inside the sheet. Capture when Camera and Location are showing and
+   the filename is scrolled away.
 5. **Viewer** (`i_viewer`, iPad only): open the tall aurora photo from the Iceland grid, which
    fills the iPad screen. On the iPad the info sheet covers the whole photo, which is why the
    iPad set has a viewer shot instead of a details shot.

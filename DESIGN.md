@@ -30,8 +30,8 @@ Core surfaces:
    change column count, long-press for multi-select, backup-status indicator.
    Videos appear as thumbnails with a duration badge.
 2. **Viewer** — full-screen pager with swipe navigation, swipe-down dismissal, and a
-   toggleable gradient toolbar (back / rotate L / rotate R / delete / info).
-   Video pages play inline with AVPlayer.
+   toggleable gradient toolbar (back / rotate L / rotate R / delete / share). Swiping up
+   pulls up the info panel. Video pages play inline with AVPlayer.
 3. **Info sheet** — metadata modal (date, camera, exposure, location map, file info,
    duration for videos).
 4. **Settings** — Immich server URL + credentials, sync on/off, sync scope,
@@ -216,7 +216,8 @@ BiscuitTin/
 │   │   ├── ViewerTransition.swift      # zoom present + interactive swipe-down dismiss
 │   │   └── ViewerState.swift           # current index, chrome visibility
 │   ├── Info/
-│   │   ├── InfoSheet.swift             # SwiftUI modal (map, camera, file rows)
+│   │   ├── InfoSheet.swift             # SwiftUI content (map, camera, file rows)
+│   │   ├── InfoPanel.swift             # drag-driven panel and its geometry
 │   │   └── InfoViewModel.swift
 │   ├── Settings/
 │   │   ├── SettingsScreen.swift        # SwiftUI form (incl. sync scope, M8 free-up-space)
@@ -798,11 +799,15 @@ disabled. Tapping opens Settings. `out_of_scope` assets do **not** count as
   finger with slight scale-down, background alpha follows progress; release past
   threshold/velocity → dismiss back into the grid cell (grid scrolls the target
   cell visible first if needed).
+- **Swipe up for info**: an upward drag pulls the info panel (§13.3) up under the finger.
+  Same conditions as the dismissal drag (min zoom, no Live Text selection or highlight).
+  It also works when it starts on a toolbar button. There is no info button; VoiceOver
+  gets a "Show info" action on Share.
 - **Chrome toggle** (req. 7): single tap toggles `ViewerToolbar` + status bar (and
   the video controls, when on a video page). The toolbar is a bottom overlay with
   a `CAGradientLayer` background — clear at top → ~55 % black at bottom — content
   inset for the home indicator.
-- **Toolbar layout** (req. 8): `[ back ]  ···spacer···  [ text.viewfinder ] [ rotate.left ] [ rotate.right ] [ trash ] [ info.circle ]`
+- **Toolbar layout** (req. 8): `[ back ]  ···spacer···  [ text.viewfinder ] [ rotate.left ] [ rotate.right ] [ trash ] [ square.and.arrow.up ]`
   (SF Symbols, white, 44 pt targets). Rotate buttons are disabled (dimmed) on
   pages whose kind has no rotator yet (video/Live Photo until M9).
 - Delete from viewer: after confirmation (per D11 — deletes locally **and** on the
@@ -816,16 +821,28 @@ disabled. Tapping opens Settings. `out_of_scope` assets do **not** count as
   menu. Paging away cancels an in-flight analysis and clears the selection. While
   text is selected, horizontal paging is disabled and a tap clears the selection
   rather than toggling the chrome. While text is selected or highlighted, the
-  swipe-down dismissal is off, so dragging a selection handle can't page or dismiss.
+  swipe-down dismissal and swipe-up info are off, so dragging a selection handle can't
+  page, dismiss or open the panel.
 
 ### 13.3 Info sheet (req. 9)
-SwiftUI `.sheet` with medium/large detents. Sections: **File** (filename, date/time,
-resolution, size, duration for videos), **Camera** (make/model/lens, ƒ, shutter,
-ISO, focal length — section hidden if empty), **Location** (non-interactive `Map` +
-place name; hidden if none), **Availability** (source badges + backup state). Data
-from `MetadataService`; the sheet opens immediately with whatever is cached and
-fills rows in as slower sources (content-editing input EXIF, `assetInfo(id:)`
-refresh) resolve — it never waits on I/O to present.
+Pulled up from the bottom of the viewer. Not a system sheet: UIKit cannot drive a sheet's
+presentation from a drag that starts outside it, so `InfoPanelController` is a child of the
+pager, positioned by `InfoPanelLayout`.
+
+- One `progress` value (0 closed, 1 open) places everything, for drags and settles alike.
+  The panel's edge follows the finger while the photo moves up; fully open, the photo is
+  at the very top of the screen with the panel directly below it. Photos taller than half
+  the screen shrink to half. Letting go settles open or closed, by position and speed.
+- Closes by dragging down (on the photo, the header, or the list when it is at its top),
+  tapping the photo, or Done. Paging, zooming and playback controls are off while it is up.
+- Sections: **File** (filename, date/time, resolution, size, duration for videos),
+  **Camera** (make/model/lens, ƒ, shutter, ISO, focal length — hidden if empty),
+  **Location** (non-interactive `Map` + place name; hidden if none), **Availability**
+  (source badges + backup state).
+- **No rows appear while it moves.** `InfoViewModel` reads everything held on the device when
+  a page becomes current, without using the network. Slower data (EXIF of an original that is
+  only in iCloud, the place name) is requested when the panel is pulled up, and applied only
+  while it is at rest. The place row is always present and is filled in when the name arrives.
 
 ### 13.4 Settings (req. 13)
 SwiftUI form:

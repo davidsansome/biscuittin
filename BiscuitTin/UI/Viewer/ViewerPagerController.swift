@@ -45,6 +45,18 @@ final class ViewerPagerController: UIViewController {
     /// Distance the dismissal drag must travel before releasing commits to it.
     private let dismissThreshold: CGFloat = 110
 
+    private let infoPan = UIPanGestureRecognizer()
+    private var infoDismissTap: UITapGestureRecognizer?
+    private var infoModel: InfoViewModel?
+    /// The info panel, from the moment it starts to appear until it has fully gone.
+    private var infoPanel: InfoPanelController?
+    private var infoLayout: InfoPanelLayout?
+    private var infoProgress: CGFloat = 0
+    private var infoDragStart: CGFloat = 0
+    private var isInfoOpen = false
+    /// Identifies the latest settle, so one that a new drag interrupted does not finish it.
+    private var infoSettleID = 0
+
     init(env: AppEnvironment,
          items: [AssetStub],
          startIndex: Int,
@@ -92,6 +104,7 @@ final class ViewerPagerController: UIViewController {
         configureToolbar()
         configureExpiredBanner()
         configureDismissGesture()
+        configureInfoGesture()
     }
 
     override func viewDidLayoutSubviews() {
@@ -123,6 +136,12 @@ final class ViewerPagerController: UIViewController {
 
     private var currentVideoControlInset: CGFloat {
         ViewerToolbar.contentHeight + view.safeAreaInsets.bottom + 8
+    }
+
+    /// The panel's layout is worked out for one screen size, so a resize closes it.
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        removeInfoPanel()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -180,7 +199,7 @@ final class ViewerPagerController: UIViewController {
 
         toolbar.onBack = { [weak self] in self?.dismissViewer() }
         toolbar.onLiveText = { [weak self] in self?.toggleLiveTextHighlight() }
-        toolbar.onInfo = { [weak self] in self?.presentInfoSheet() }
+        toolbar.onInfo = { [weak self] in self?.showInfo() }
         toolbar.onRotateLeft = { [weak self] in self?.rotateCurrent(clockwise: false) }
         toolbar.onRotateRight = { [weak self] in self?.rotateCurrent(clockwise: true) }
         toolbar.onDelete = { [weak self] in self?.deleteCurrent() }
@@ -192,6 +211,19 @@ final class ViewerPagerController: UIViewController {
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handleDismissPan(_:)))
         pan.delegate = self
         contentContainer.addGestureRecognizer(pan)
+    }
+
+    /// On the root view rather than `contentContainer`, because a swipe up from the bottom of
+    /// the screen often starts on a toolbar button, and the toolbar is not in that container.
+    private func configureInfoGesture() {
+        infoPan.addTarget(self, action: #selector(handleInfoPan(_:)))
+        infoPan.delegate = self
+        view.addGestureRecognizer(infoPan)
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTapOutsideInfo(_:)))
+        tap.delegate = self
+        view.addGestureRecognizer(tap)
+        infoDismissTap = tap
     }
 
     // MARK: - Expired session
@@ -309,6 +341,7 @@ final class ViewerPagerController: UIViewController {
         currentCell()?.setChromeVisible(isChromeVisible, animated: false)
         currentCell()?.setCurrentPage(true)
         updateLiveTextState()
+        prepareInfo(for: stub)
 
         guard stub.kind == .video, let cell = currentCell() else { return }
         cell.videoView.showLoading()
@@ -331,7 +364,7 @@ final class ViewerPagerController: UIViewController {
                     self.videoProvider.activateAudioSessionForPlayback()
                     self.isAudioSessionActive = true
                     cell.videoView.attach(player: AVPlayer(playerItem: item), autoplay: true)
-                    cell.setChromeVisible(self.isChromeVisible, animated: false)
+                    cell.setChromeVisible(self.isChromeVisible && self.infoPanel == nil, animated: false)
                 }
             } catch is CancellationError {
                 return
@@ -591,22 +624,159 @@ final class ViewerPagerController: UIViewController {
         }
     }
 
-    // MARK: - Info sheet (requirement 9)
+    // MARK: - Info panel (requirement 9)
 
-    private func presentInfoSheet() {
-        guard items.indices.contains(currentIndex) else { return }
-        let stub = items[currentIndex]
-
-        // Opens immediately with the stub-derived subset and fills in as sources resolve.
-        let viewModel = InfoViewModel(stub: stub,
-                                      resolveAsset: { [weak self] in await self?.asset(for: stub) },
-                                      metadataService: metadataService)
-        let host = UIHostingController(rootView: InfoSheet(viewModel: viewModel))
-        if let sheet = host.sheetPresentationController {
-            sheet.detents = [.medium(), .large()]
-            sheet.prefersGrabberVisible = true
+    /// Starts reading the page's details now, so they are there before the panel is.
+    private func prepareInfo(for stub: AssetStub) {
+        let model = InfoViewModel(stub: stub,
+                                  resolveAsset: { [weak self] in await self?.asset(for: stub) },
+                                  metadataService: metadataService)
+        model.prefetch()
+        infoModel = model
+        // The page was reloaded under an open panel, for example when a rotation finished.
+        if infoPanel != nil {
+            let wasOpen = isInfoOpen
+            removeInfoPanel()
+            if wasOpen, installInfoPanel() {
+                setInfoProgress(1)
+                finishInfoSettle(open: true)
+            }
         }
-        present(host, animated: true)
+    }
+
+    private func showInfo() {
+        guard infoPanel == nil, installInfoPanel() else { return }
+        settleInfo(open: true, velocity: 0)
+    }
+
+    /// Adds the panel in its closed position, off the bottom of the screen.
+    private func installInfoPanel() -> Bool {
+        guard let infoModel, let cell = currentCell(),
+              presentedViewController == nil, !isBeingPresented, !isBeingDismissed else { return false }
+
+        let layout = InfoPanelLayout(bounds: view.bounds.size, imageFrame: cell.contentFrame)
+        let panel = InfoPanelController(viewModel: infoModel,
+                                        bottomInset: view.safeAreaInsets.bottom,
+                                        onDone: { [weak self] in self?.settleInfo(open: false, velocity: 0) })
+        addChild(panel)
+        panel.view.frame = CGRect(x: 0, y: layout.openTop, width: view.bounds.width,
+                                  height: layout.travel + InfoPanelController.overhang)
+        view.addSubview(panel.view)
+        panel.didMove(toParent: self)
+        panel.view.layoutIfNeeded()
+
+        infoPanel = panel
+        infoLayout = layout
+        infoModel.load()
+        infoModel.holdsUpdates = true
+        // Paging, zooming and playback controls are off until the panel has gone.
+        contentContainer.isUserInteractionEnabled = false
+        cell.setChromeVisible(false, animated: true)
+        setInfoProgress(0)
+        return true
+    }
+
+    private func removeInfoPanel() {
+        guard let panel = infoPanel else { return }
+        infoSettleID += 1
+        [panel.view, contentContainer, toolbar, expiredBanner].forEach { $0.layer.removeAllAnimations() }
+        setInfoProgress(0)
+        panel.willMove(toParent: nil)
+        panel.view.removeFromSuperview()
+        panel.removeFromParent()
+        infoPanel = nil
+        infoLayout = nil
+        isInfoOpen = false
+        infoModel?.holdsUpdates = false
+        contentContainer.isUserInteractionEnabled = true
+        currentCell()?.setChromeVisible(isChromeVisible, animated: true)
+    }
+
+    private func setInfoProgress(_ progress: CGFloat) {
+        guard let infoPanel, let infoLayout else { return }
+        infoProgress = progress
+        infoPanel.view.transform = CGAffineTransform(translationX: 0, y: infoLayout.panelOffset(at: progress))
+        contentContainer.transform = infoLayout.imageTransform(at: progress)
+        setChromeAlpha(isChromeVisible ? max(0, 1 - progress * 3) : 0)
+    }
+
+    @objc private func handleInfoPan(_ gesture: UIPanGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            if infoPanel == nil {
+                guard installInfoPanel() else { return }
+            } else {
+                catchInfoPanel()
+            }
+            infoDragStart = infoProgress
+            // Drop the distance it takes to recognise a drag, so the panel does not jump by it.
+            // Only that much: when the main thread is busy the first event can arrive with most
+            // of a quick swipe already behind it, and that movement has to count.
+            let moved = gesture.translation(in: view).y
+            let slop = min(abs(moved), 10)
+            gesture.setTranslation(CGPoint(x: 0, y: moved < 0 ? moved + slop : moved - slop), in: view)
+            followInfoDrag(gesture)
+        case .changed:
+            followInfoDrag(gesture)
+        case .ended, .cancelled, .failed:
+            guard let infoLayout else { return }
+            followInfoDrag(gesture)
+            let velocity = gesture.state == .ended ? -gesture.velocity(in: view).y / infoLayout.travel : 0
+            settleInfo(open: InfoPanelLayout.settlesOpen(progress: infoProgress,
+                                                         velocity: velocity,
+                                                         startedOpen: isInfoOpen),
+                       velocity: velocity)
+        default:
+            break
+        }
+    }
+
+    private func followInfoDrag(_ gesture: UIPanGestureRecognizer) {
+        guard let infoLayout else { return }
+        let moved = -gesture.translation(in: view).y / infoLayout.travel
+        setInfoProgress(min(1, max(0, infoDragStart + moved)))
+    }
+
+    /// Stops a settle in flight and takes over from wherever it had visibly got to.
+    private func catchInfoPanel() {
+        guard let infoPanel, let infoLayout else { return }
+        infoSettleID += 1
+        infoModel?.holdsUpdates = true
+        let offset = infoPanel.view.layer.presentation()?.affineTransform().ty
+            ?? infoPanel.view.transform.ty
+        [infoPanel.view, contentContainer, toolbar, expiredBanner].forEach { $0.layer.removeAllAnimations() }
+        setInfoProgress(infoLayout.progress(forPanelOffset: offset))
+    }
+
+    /// Animates to fully open or closed. `velocity` is in progress per second, and carries the
+    /// finger's speed into the animation.
+    private func settleInfo(open: Bool, velocity: CGFloat) {
+        guard infoPanel != nil else { return }
+        infoModel?.holdsUpdates = true
+        infoSettleID += 1
+        let id = infoSettleID
+        let remaining = (open ? 1 : 0) - infoProgress
+        // UIKit's spring velocity is relative to the distance left to travel.
+        let springVelocity = abs(remaining) > 0.01 ? min(20, max(0, velocity / remaining)) : 0
+        UIView.animate(withDuration: 0.4, delay: 0,
+                       usingSpringWithDamping: 1, initialSpringVelocity: springVelocity,
+                       options: [.allowUserInteraction]) {
+            self.setInfoProgress(open ? 1 : 0)
+        } completion: { _ in
+            guard id == self.infoSettleID else { return }
+            self.finishInfoSettle(open: open)
+        }
+    }
+
+    private func finishInfoSettle(open: Bool) {
+        guard open else { return removeInfoPanel() }
+        isInfoOpen = true
+        infoModel?.holdsUpdates = false
+        UIAccessibility.post(notification: .screenChanged, argument: infoPanel?.view)
+    }
+
+    @objc private func handleTapOutsideInfo(_ gesture: UITapGestureRecognizer) {
+        settleInfo(open: false, velocity: 0)
     }
 
     /// The full asset behind a page. A partner's asset is not in the timeline, but it never has
@@ -699,17 +869,50 @@ extension ViewerPagerController: UICollectionViewDelegateFlowLayout {
 // MARK: - Gesture arbitration
 
 extension ViewerPagerController: UIGestureRecognizerDelegate {
-    /// The dismissal drag only takes over when the gesture is clearly vertical and the page is
-    /// not zoomed in — otherwise horizontal paging and pan-while-zoomed keep priority (§13.2).
+    enum VerticalDrag {
+        case up, down
+    }
+
+    /// Nil when the drag is not clearly vertical, which leaves it to horizontal paging.
+    static func verticalDrag(for velocity: CGPoint) -> VerticalDrag? {
+        guard abs(velocity.y) > abs(velocity.x) else { return nil }
+        return velocity.y > 0 ? .down : .up
+    }
+
+    /// The dismissal (down) and info (up) drags only take over when the gesture is clearly
+    /// vertical and the page is not zoomed in — otherwise horizontal paging and
+    /// pan-while-zoomed keep priority (§13.2).
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === infoDismissTap {
+            guard let panel = infoPanel?.view else { return false }
+            return !panel.bounds.contains(gestureRecognizer.location(in: panel))
+        }
         guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
+        if let infoPanel {
+            return pan === infoPan && infoPanShouldBegin(over: infoPanel)
+        }
         guard currentCell()?.isAtMinimumZoom ?? true else { return false }
-        // Dragging a selection handle downward would otherwise dismiss the viewer.
+        // Dragging a selection handle would otherwise dismiss the viewer or open the info panel.
         if let cell = currentCell(), cell.hasActiveTextSelection || cell.isLiveTextHighlighted {
             return false
         }
-        let velocity = pan.velocity(in: view)
-        return abs(velocity.y) > abs(velocity.x) && velocity.y > 0
+        return Self.verticalDrag(for: pan.velocity(in: view)) == (pan === infoPan ? .up : .down)
+    }
+
+    /// Over the panel's list, a drag scrolls. The exception is pulling down when it is already at
+    /// the top, which moves the panel, as on a system sheet.
+    private func infoPanShouldBegin(over panel: InfoPanelController) -> Bool {
+        guard let direction = Self.verticalDrag(for: infoPan.velocity(in: view)) else { return false }
+        guard let scroll = panel.scrollView(at: infoPan.location(in: panel.view)) else { return true }
+        return direction == .down && scroll.contentOffset.y <= -scroll.adjustedContentInset.top + 0.5
+    }
+
+    /// Makes the list wait for the decision above instead of racing it.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === infoPan, let panel = infoPanel?.view,
+              other is UIPanGestureRecognizer, let otherView = other.view else { return false }
+        return otherView.isDescendant(of: panel)
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,

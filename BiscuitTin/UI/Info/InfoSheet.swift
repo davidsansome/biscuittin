@@ -1,16 +1,19 @@
 import SwiftUI
 import MapKit
 
-/// Metadata modal shown by the viewer's info button (requirement 9, §13.3).
+/// Content of the info panel the viewer slides up from the bottom (requirement 9, §13.3).
 ///
 /// Sections hide themselves when they have nothing to show, so a screenshot with no camera or
 /// location data does not render a wall of blanks.
 struct InfoSheet: View {
     @ObservedObject var viewModel: InfoViewModel
-    @Environment(\.dismiss) private var dismiss
+    /// Space to leave below the last row for the home indicator.
+    let bottomInset: CGFloat
+    let onDone: () -> Void
 
     var body: some View {
-        NavigationStack {
+        VStack(spacing: 0) {
+            header
             List {
                 fileSection
                 if viewModel.metadata.hasCameraInfo { cameraSection }
@@ -18,15 +21,32 @@ struct InfoSheet: View {
                 availabilitySection
             }
             .listStyle(.insetGrouped)
-            .navigationTitle(viewModel.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+            .contentMargins(.top, 8, for: .scrollContent)
+            .contentMargins(.bottom, bottomInset, for: .scrollContent)
+        }
+    }
+
+    private var header: some View {
+        VStack(spacing: 0) {
+            Capsule()
+                .fill(.tertiary)
+                .frame(width: 36, height: 5)
+                .padding(.top, 6)
+                .accessibilityHidden(true)
+            ZStack {
+                Text(viewModel.title)
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                HStack {
+                    Spacer()
+                    Button("Done", action: onDone)
+                        .fontWeight(.semibold)
                 }
             }
+            .padding(.horizontal, 20)
+            .frame(height: 44)
         }
-        .task { viewModel.load() }
+        .contentShape(Rectangle())
     }
 
     // MARK: - Sections
@@ -82,9 +102,11 @@ struct InfoSheet: View {
                 .listRowInsets(EdgeInsets())
                 .allowsHitTesting(false)
 
-                if let place = viewModel.metadata.placeName {
-                    InfoRow(label: "Place", value: place)
-                }
+                // Always present, so the name arriving fills the row in rather than adding one.
+                InfoRow(label: "Place",
+                        value: viewModel.metadata.placeName
+                            ?? (viewModel.isPlacePending ? "…" : "Not available"))
+                    .lineLimit(1)
                 InfoRow(label: "Coordinates",
                         value: String(format: "%.5f, %.5f", coordinate.latitude, coordinate.longitude))
             }
