@@ -790,7 +790,9 @@ disabled. Tapping opens Settings. `out_of_scope` assets do **not** count as
 - **Video pages** (`VideoPlayerPageView`): show the poster frame instantly, attach
   an `AVPlayer` from `VideoPlaybackProvider`, and autoplay when the page becomes
   current; pause and reset when paged away. Center play/pause button appears with
-  the chrome; a thin scrubber with elapsed/remaining time sits just above the
+  the chrome, but fades out as soon as playback starts (autoplay included) and
+  returns on the next tap, which leaves the chrome alone if it was already
+  showing; a thin scrubber with elapsed/remaining time sits just above the
   toolbar (chrome-tied). Pinch zoom is disabled on video pages. Audio session
   category `.playback`, activated on first play. Player-item setup is async and
   never blocks the page swipe.

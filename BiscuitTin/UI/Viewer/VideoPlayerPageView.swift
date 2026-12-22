@@ -5,7 +5,8 @@ import AVFoundation
 ///
 /// The poster frame shows instantly and the player is attached asynchronously, so paging onto
 /// a video never stalls the swipe (§14 P4). Playback starts when the page becomes current and
-/// stops when it is paged away; the transport controls follow the chrome.
+/// stops when it is paged away; the transport controls follow the chrome, except that the
+/// play/pause button also fades out whenever playback starts and returns on the next tap.
 final class VideoPlayerPageView: UIView {
 
     var onSingleTap: (() -> Void)?
@@ -25,6 +26,10 @@ final class VideoPlayerPageView: UIView {
     private var endObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
     private var isScrubbing = false
+    private var areControlsVisible = true
+    /// Set when playback starts, so the button does not cover the video. Independent of the
+    /// chrome: the scrubber and toolbar stay up.
+    private var isPlayPauseDismissed = false
     private var loadTask: Task<Void, Never>?
 
     /// Distance from the bottom edge reserved for the viewer toolbar, including its safe-area
@@ -179,8 +184,10 @@ final class VideoPlayerPageView: UIView {
         }
 
         if autoplay {
-            play()
+            // The button was hidden while loading, so there is nothing to fade out.
+            play(animated: false)
         } else {
+            setPlayPauseDismissed(false, animated: false)
             updatePlayPauseIcon(isPlaying: false)
         }
     }
@@ -226,6 +233,14 @@ final class VideoPlayerPageView: UIView {
         updatePlayPauseIcon(isPlaying: false)
     }
 
+    /// Unlike `detachPlayer`, also restores the play/pause button. Detaching alone leaves it
+    /// dismissed so it does not reappear while the viewer animates closed.
+    func prepareForReuse() {
+        detachPlayer()
+        setPoster(nil)
+        setPlayPauseDismissed(false, animated: false)
+    }
+
     func setLoadTask(_ task: Task<Void, Never>?) {
         loadTask?.cancel()
         loadTask = task
@@ -233,10 +248,12 @@ final class VideoPlayerPageView: UIView {
 
     // MARK: - Transport
 
-    func play() {
+    func play(animated: Bool = true) {
         guard let player else { return }
         player.play()
         updatePlayPauseIcon(isPlaying: true)
+        // VoiceOver cannot focus a transparent button, so it would lose its only pause control.
+        setPlayPauseDismissed(!UIAccessibility.isVoiceOverRunning, animated: animated)
     }
 
     func pause() {
@@ -260,13 +277,30 @@ final class VideoPlayerPageView: UIView {
     }
 
     @objc private func handleTap() {
+        handleSingleTap()
+    }
+
+    /// Brings back a dismissed play/pause button. Only once it is showing does a tap go on to
+    /// toggle the chrome. When the chrome is hidden, one tap restores both.
+    func handleSingleTap() {
+        if isPlayPauseDismissed {
+            let onlyButtonWasHidden = areControlsVisible && !playPauseButton.isHidden
+            setPlayPauseDismissed(false, animated: true)
+            if onlyButtonWasHidden { return }
+        }
         onSingleTap?()
+    }
+
+    private func setPlayPauseDismissed(_ dismissed: Bool, animated: Bool) {
+        isPlayPauseDismissed = dismissed
+        setControlsVisible(areControlsVisible, animated: animated)
     }
 
     /// Chrome visibility drives the transport controls too.
     func setControlsVisible(_ visible: Bool, animated: Bool) {
+        areControlsVisible = visible
         let apply = {
-            self.playPauseButton.alpha = visible ? 1 : 0
+            self.playPauseButton.alpha = visible && !self.isPlayPauseDismissed ? 1 : 0
             self.controlsStack.alpha = visible ? 1 : 0
         }
         animated ? UIView.animate(withDuration: 0.2, animations: apply) : apply()

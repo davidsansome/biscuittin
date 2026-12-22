@@ -63,6 +63,43 @@ final class ViewerUITests: XCTestCase {
         XCTAssertEqual(spinner?.isAnimating, false)
     }
 
+    func testPlayPauseButtonHidesOnPlayAndReturnsOnTap() throws {
+        let view = VideoPlayerPageView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let button = try XCTUnwrap(view.subviews.compactMap { $0 as? UIButton }.first)
+        let controls = try XCTUnwrap(view.subviews.compactMap { $0 as? UIStackView }.first)
+        var chromeVisible = true
+        view.onSingleTap = {
+            chromeVisible.toggle()
+            view.setControlsVisible(chromeVisible, animated: false)
+        }
+
+        view.attach(player: AVPlayer(), autoplay: true)
+        view.setControlsVisible(true, animated: false)
+        XCTAssertEqual(button.alpha, 0)
+        XCTAssertEqual(controls.alpha, 1)
+
+        // The first tap only brings the button back; the next hides everything.
+        view.handleSingleTap()
+        XCTAssertEqual(button.alpha, 1)
+        XCTAssertTrue(chromeVisible)
+        view.handleSingleTap()
+        XCTAssertEqual(button.alpha, 0)
+        XCTAssertFalse(chromeVisible)
+
+        // Playback that starts with the chrome hidden: one tap restores both.
+        view.play()
+        view.handleSingleTap()
+        XCTAssertEqual(button.alpha, 1)
+        XCTAssertTrue(chromeVisible)
+
+        view.play()
+        XCTAssertEqual(button.alpha, 0)
+        view.detachPlayer()
+        XCTAssertEqual(button.alpha, 0, "must not reappear while the viewer closes")
+        view.prepareForReuse()
+        XCTAssertEqual(button.alpha, 1)
+    }
+
     func testIndexAfterRemovingHandlesAllPositions() {
         // Removed before current: shift current index back by 1 to stay on the same item.
         XCTAssertEqual(ViewerPagerController.indexAfterRemoving(1, currentIndex: 3, remainingCount: 4), 2)
