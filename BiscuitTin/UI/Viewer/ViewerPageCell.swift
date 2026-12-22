@@ -76,8 +76,7 @@ final class ViewerPageCell: UICollectionViewCell {
         photoView.setLiveTextAnalysis(nil)
         clearRotationOverlay()
         photoView.setImage(nil, resetZoom: true)
-        videoView.detachPlayer()
-        videoView.setPoster(nil)
+        videoView.prepareForReuse()
         videoView.isHidden = true
         photoView.isHidden = false
     }
