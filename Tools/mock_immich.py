@@ -329,7 +329,10 @@ def all_assets():
 
 
 def find_asset(asset_id):
-    return UPLOADED_ASSETS.get(asset_id) or next((a for a in ASSETS if a["id"] == asset_id), None)
+    if asset_id in UPLOADED_ASSETS:
+        return UPLOADED_ASSETS[asset_id]
+    partners = [a for partner_id, _, _ in PARTNERS[:PARTNER_COUNT] for a in build_partner_assets(partner_id, 18)]
+    return next((a for a in ASSETS + partners if a["id"] == asset_id), None)
 
 
 def checksum_hex(asset):
@@ -500,9 +503,14 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/assets/") and path.endswith("/original"):
             if not self._authorized():
                 return self._send(401, {"message": "unauthorized"})
-            data = UPLOADED_DATA.get(path.split("/")[3])
+            asset_id = path.split("/")[3]
+            data = UPLOADED_DATA.get(asset_id)
             if data is None:
-                return self._send(404, {"message": "Asset not found"})
+                if "asset-" not in asset_id:
+                    return self._send(404, {"message": "Asset not found"})
+                # Synthetic assets, a partner's included, have no file; any picture will do.
+                index = int(asset_id.split("-")[-1])
+                data = solid_png(1200, 800, COLOURS[index % len(COLOURS)])
             return self._send(200, data, content_type="application/octet-stream")
 
         if path.startswith("/api/assets/") and path.endswith("/video/playback"):

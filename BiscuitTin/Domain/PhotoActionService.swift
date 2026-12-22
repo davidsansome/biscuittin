@@ -164,16 +164,7 @@ actor PhotoActionService {
             guard let stub = currentLocal[id]?.stub, stub.hasLocal else { return nil }
             // Dimensions swap on a quarter turn; publishing the updated stub keeps grid
             // tiles and the viewer's aspect-fit correct without a full rebuild.
-            return AssetStub(id: stub.id,
-                             captureDate: stub.captureDate,
-                             hasLocal: stub.hasLocal,
-                             hasRemote: stub.hasRemote,
-                             kind: stub.kind,
-                             durationSeconds: stub.durationSeconds,
-                             pixelWidth: stub.pixelHeight,
-                             pixelHeight: stub.pixelWidth,
-                             latitude: stub.latitude,
-                             longitude: stub.longitude)
+            return stub.resized(width: stub.pixelHeight, height: stub.pixelWidth)
         }
 
         // Invalidate *before* publishing: the update makes the grid reconfigure those cells
@@ -242,6 +233,41 @@ actor PhotoActionService {
         }
 
         guard rotatedSomething else { throw RotationError.assetUnavailable }
+    }
+
+    // MARK: - Edits from the Edit screen (§13.5)
+
+    /// Shows an edit that has just been saved to the device's photo.
+    func refreshAfterEdit(_ id: AssetID) async {
+        invalidateCaches(for: [id])
+        guard let localIdentifier = id.localIdentifier,
+              let phAsset = resolver.resolve(localIdentifier),
+              let stub = await timelineStore.assets(for: [id])[id]?.stub, stub.hasLocal else { return }
+        await timelineStore.applyChange(.update([
+            stub.resized(width: Int32(phAsset.pixelWidth), height: Int32(phAsset.pixelHeight))
+        ]))
+    }
+
+    /// Replaces the server's copy with the edited one, or queues that for later (D22).
+    func pushEdit(of asset: Asset) async throws {
+        guard let localIdentifier = asset.localIdentifier, let remoteLibrary else { return }
+        // Looked up now rather than taken from `asset`, as in `rotateOne`.
+        var immichID = asset.immichID
+        if let current = try? await remoteLibrary.immichID(forLocalIdentifier: localIdentifier) {
+            immichID = current
+        }
+        guard let immichID else { return }
+        do {
+            try await remoteLibrary.pushLocalRendition(localIdentifier: localIdentifier)
+        } catch {
+            let incomplete = error as? ReplacementIncomplete
+            try? await remoteLibrary.enqueueLocalReconcile(localIdentifier: localIdentifier,
+                                                           immichID: immichID,
+                                                           mediaKind: asset.stub.kind,
+                                                           uploadedID: incomplete?.newID,
+                                                           uploadedChecksum: incomplete?.newChecksumHex)
+            throw incomplete?.underlying ?? error
+        }
     }
 
     // MARK: - Delete (requirement 10)

@@ -4,14 +4,15 @@ import UIKit
 ///
 /// Semi-transparent with a vertical gradient — fully clear at the top, ~55 % black at the
 /// bottom — so it reads over any photo without hiding it. Back sits on the left; Live Text (only
-/// on photos with text in them), rotate left, rotate right, delete and share are grouped on the
-/// right. Info has no button: it opens by swiping up on the page.
+/// on photos with text in them), rotate left, rotate right, edit, delete and share are grouped on
+/// the right. Info has no button: it opens by swiping up on the page.
 final class ViewerToolbar: UIView {
 
     var onBack: (() -> Void)?
     var onLiveText: (() -> Void)?
     var onRotateLeft: (() -> Void)?
     var onRotateRight: (() -> Void)?
+    var onEdit: (() -> Void)?
     var onDelete: (() -> Void)?
     var onShare: (() -> Void)?
     /// VoiceOver's route to the info sheet, which is otherwise only reachable by swiping up.
@@ -22,6 +23,7 @@ final class ViewerToolbar: UIView {
     private let liveTextButton = UIButton(type: .system)
     private let rotateLeftButton = UIButton(type: .system)
     private let rotateRightButton = UIButton(type: .system)
+    private let editButton = UIButton(type: .system)
     private let deleteButton = UIButton(type: .system)
     let shareButton = UIButton(type: .system)
     private let rightStack = UIStackView()
@@ -48,6 +50,8 @@ final class ViewerToolbar: UIView {
                   accessibilityLabel: "Rotate left")
         configure(rotateRightButton, systemName: "rotate.right", action: #selector(rotateRightTapped),
                   accessibilityLabel: "Rotate right")
+        configure(editButton, systemName: "slider.horizontal.3", action: #selector(editTapped),
+                  accessibilityLabel: "Edit")
         configure(deleteButton, systemName: "trash", action: #selector(deleteTapped),
                   accessibilityLabel: "Delete")
         configure(shareButton, systemName: "square.and.arrow.up", action: #selector(shareTapped),
@@ -66,7 +70,7 @@ final class ViewerToolbar: UIView {
         rightStack.translatesAutoresizingMaskIntoConstraints = false
         // Live Text first: it appears and disappears per photo, and at the leading end of a
         // trailing-pinned stack that moves nothing else.
-        [liveTextButton, rotateLeftButton, rotateRightButton, deleteButton, shareButton]
+        [liveTextButton, rotateLeftButton, rotateRightButton, editButton, deleteButton, shareButton]
             .forEach(rightStack.addArrangedSubview)
 
         addSubview(backButton)
@@ -122,7 +126,15 @@ final class ViewerToolbar: UIView {
         }
     }
 
-    /// Hides the controls that change a photo, for a library the user does not own (§22).
+    /// The Edit screen takes stills only. Dimmed rather than hidden on videos, so the rotate
+    /// buttons stay put while paging.
+    func setEditAvailable(_ available: Bool) {
+        editButton.isEnabled = available
+        editButton.alpha = available ? 1 : 0.35
+    }
+
+    /// Hides the controls that change a photo, for a library the user does not own (§22). Edit
+    /// stays: resizing makes a separate copy.
     func setEditingAvailable(_ available: Bool) {
         [rotateLeftButton, rotateRightButton, deleteButton].forEach { $0.isHidden = !available }
     }
@@ -140,8 +152,8 @@ final class ViewerToolbar: UIView {
     /// Touches only count inside the actual controls; the gradient area above them stays
     /// transparent to taps so the chrome toggle keeps working there.
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        for control in [backButton, liveTextButton, rotateLeftButton, rotateRightButton, deleteButton,
-                        shareButton]
+        for control in [backButton, liveTextButton, rotateLeftButton, rotateRightButton, editButton,
+                        deleteButton, shareButton]
         where control.isEnabled && !control.isHidden && control.frame.contains(convert(point, to: control.superview)) {
             return true
         }
@@ -152,6 +164,7 @@ final class ViewerToolbar: UIView {
     @objc private func liveTextTapped() { onLiveText?() }
     @objc private func rotateLeftTapped() { onRotateLeft?() }
     @objc private func rotateRightTapped() { onRotateRight?() }
+    @objc private func editTapped() { onEdit?() }
     @objc private func deleteTapped() { onDelete?() }
     @objc private func shareTapped() { onShare?() }
 }

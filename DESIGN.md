@@ -30,7 +30,7 @@ Core surfaces:
    change column count, long-press for multi-select, backup-status indicator.
    Videos appear as thumbnails with a duration badge.
 2. **Viewer** — full-screen pager with swipe navigation, swipe-down dismissal, and a
-   toggleable gradient toolbar (back / rotate L / rotate R / delete / share). Swiping up
+   toggleable gradient toolbar (back / rotate L / rotate R / edit / delete / share). Swiping up
    pulls up the info panel. Video pages play inline with AVPlayer.
 3. **Info sheet** — metadata modal (date, camera, exposure, location map, file info,
    duration for videos).
@@ -60,7 +60,8 @@ Core surfaces:
   (Search was a non-goal at review; promoted to requirement 15 on 2026-08-29 — §19.)
 - Multi-account / multi-server support.
 - Downloading remote originals for permanent offline storage (beyond caches).
-- Any edits other than 90° rotation.
+- Edits other than 90° rotation. (Crop, straighten, light and colour adjustments and resized
+  copies were added on 2026-12-22 — §13.5.)
 - Live Photo motion playback — Live Photos are displayed as still images in v1
   (they are tracked as a distinct media kind from day one, see D3, so motion
   playback and rotation can be added without model changes).
@@ -170,6 +171,14 @@ BiscuitTin/
 │   │   ├── ImageRotator.swift      # v1: Core Image pixel rotation
 │   │   ├── VideoRotator.swift      # M9: lossless AVMutableMovie transform remux
 │   │   └── LivePhotoRotator.swift  # M9: PHLivePhotoEditingContext
+│   ├── Editing/
+│   │   ├── EditRecipe.swift        # crop, straighten, turns: instructions and geometry
+│   │   ├── ColorAdjustments.swift  # sliders, as one function of colour; Auto
+│   │   ├── EditRenderer.swift      # recipe → pixels (Core Image)
+│   │   ├── PhotoEditService.swift  # opens a photo for editing, saves the result
+│   │   ├── CopySettings.swift      # resize options, size arithmetic, byte-limit search
+│   │   ├── ImageCopyRenderer.swift # scales and encodes a copy from a temporary file
+│   │   └── PhotoCopyService.swift  # fetches the source, saves copies as new photos
 │   └── MetadataService.swift       # builds AssetMetadata for Info sheet
 │
 ├── Local/
@@ -219,6 +228,14 @@ BiscuitTin/
 │   │   ├── InfoSheet.swift             # SwiftUI content (map, camera, file rows)
 │   │   ├── InfoPanel.swift             # drag-driven panel and its geometry
 │   │   └── InfoViewModel.swift
+│   ├── Editor/
+│   │   ├── PhotoEditorController.swift # Edit screen: preview, compare, Share / Save Copy
+│   │   ├── EditModel.swift             # state of Crop and Adjust, preview renderer
+│   │   ├── CropView.swift              # photo behind a draggable frame
+│   │   ├── EditPanels.swift            # Crop and Adjust controls
+│   │   ├── RulerSlider.swift           # scrolling ruler
+│   │   ├── ResizePanel.swift           # SwiftUI controls
+│   │   └── ResizeModel.swift
 │   ├── Settings/
 │   │   ├── SettingsScreen.swift        # SwiftUI form (incl. sync scope, M8 free-up-space)
 │   │   └── SettingsViewModel.swift     # validate URL, login, sync toggle & scope
@@ -488,7 +505,8 @@ CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT);
 
 final class LocalAssetEditor {
     /// Applies a rotator's output (D10) via PHContentEditingInput/Output.
-    /// adjustmentData: formatIdentifier "dev.biscuittin.rotate", version "1".
+    /// adjustmentData: formatIdentifier "dev.biscuittin.rotate", version "1" for videos;
+    /// photos and Live Photos save an edit recipe ("dev.biscuittin.edit", §13.5).
     func applyRotation(asset: PHAsset, clockwise: Bool, rotator: AssetRotator) async throws
 }
 
@@ -809,8 +827,9 @@ disabled. Tapping opens Settings. `out_of_scope` assets do **not** count as
   the video controls, when on a video page). The toolbar is a bottom overlay with
   a `CAGradientLayer` background — clear at top → ~55 % black at bottom — content
   inset for the home indicator.
-- **Toolbar layout** (req. 8): `[ back ]  ···spacer···  [ text.viewfinder ] [ rotate.left ] [ rotate.right ] [ trash ] [ square.and.arrow.up ]`
-  (SF Symbols, white, 44 pt targets). Rotate buttons are disabled (dimmed) on
+- **Toolbar layout** (req. 8): `[ back ]  ···spacer···  [ text.viewfinder ] [ rotate.left ] [ rotate.right ] [ slider.horizontal.3 ] [ trash ] [ square.and.arrow.up ]`
+  (SF Symbols, white, 44 pt targets). Edit (`slider.horizontal.3`) opens §13.5; it is dimmed on
+  videos, and stays available on partners' photos, where it can only make copies. Rotate buttons are disabled (dimmed) on
   pages whose kind has no rotator yet (video/Live Photo until M9).
 - Delete from viewer: after confirmation (per D11 — deletes locally **and** on the
   server), advance to the next asset, or dismiss if it was the last one.
@@ -880,6 +899,63 @@ SwiftUI form:
   thumbnail disk cache — a server asset cannot be opened without a credential, so it
   is not shown (Implementation Log, 2026-09-27). Assets with a local copy stay. A
   separate "Remove server data" button does the same and also forgets the server URL.
+
+### 13.5 Edit screen
+Opened from the viewer's Edit button. Three tools, Crop, Adjust and Resize, are tabs of a
+standalone `UITabBar`: the photo stays put and only the controls change, which a tab bar
+controller with its separate pages would not give. Crop and Adjust save to the photo with Done;
+Resize never does. An edit carries over between tabs whether or not it is saved, so a crop can be
+shared small without touching the photo. Cancel asks first if there is anything to lose.
+
+**One recipe.** `EditRecipe` holds the flip, quarter turns, straighten angle, crop (fractions of
+the turned photo) and `ColorAdjustments`. `EditRenderer` applies it with Core Image, at any size,
+for the previews, for saving, for each frame of a Live Photo and for Resize, so they all agree.
+
+**Saving.**
+- The recipe is stored in PhotoKit's adjustment data (`SavedEdit`). Reopening Edit gets the
+  untouched original plus the recipe, so sliders are where they were left and nothing is
+  re-encoded twice. Resetting everything reverts the asset to its original.
+- **PhotoKit keeps only the first original and the latest result.** A recipe made on top of
+  another app's edit can never be replayed, so it is marked `startsFromOriginal: false` and later
+  edits start from the photo as it looks.
+- The viewer's rotate buttons add to a saved recipe rather than flattening it.
+- The server's copy is then replaced with the new rendition in the background, through the same
+  path and retry queue as rotation (D22).
+- Photos that are only on the server, or that iOS won't let the app change, have no original on
+  the device to go back to. Done saves a new photo, and the screen says so when it opens.
+- A partner's photo (§22) opens on Resize alone, with no tab bar.
+
+**Crop**: drag the frame's edges and corners, pinch or drag the photo behind it. The frame always
+comes to rest centred. Straightening shrinks the crop just enough to avoid blank corners, and
+turning back restores it.
+
+**Adjust**: Auto, exposure, highlights, shadows, contrast, saturation, warmth and tint share one
+ruler. They are a single function of colour (`ColorAdjustments.apply`), evaluated into a lookup
+table for the GPU. Auto only moves the sliders, so what it did can be seen and changed.
+
+**Resize** makes a smaller copy, for uploading to a site with a size limit for example.
+- **The original cannot be overwritten.** The top bar has Share and Save Copy where another
+  tool has Done. The renderer works on a private temporary export, and `PhotoCopyService` only
+  ever creates assets. A saved copy is dated like its original, so they sit together, and is
+  backed up like any new photo.
+- **The preview is the real file**, decoded again after encoding, so it shows the actual
+  compression at the actual size. Pinch to inspect; hold to see the original in the same
+  framing. Rendering runs one at a time and always ends on the newest settings, so the preview
+  follows a slider drag.
+- **Size**: common long edges up to the original, or a typed width and/or height. Never enlarges.
+- **Format**: JPEG (default, because every site accepts it), HEIC, PNG. ImageIO offers one
+  quality value for JPEG and HEIC and none for PNG. The two scales are not equivalent, so each
+  is remembered separately.
+- **Keep file under**: takes the highest quality from 40 to 95 that fits, and reduces the
+  resolution only when 40 is still too big. Limits are decimal (1 MB = 1,000,000 bytes), which
+  also satisfies a site that counts 1,048,576.
+- **Remove location** is on every time the screen opens; turning it off applies to that photo
+  only. It drops GPS and IPTC, which can name a place in words. Other metadata is copied from
+  an allow-list (EXIF without the maker note, TIFF), since the rest describes the original.
+- Transparent images become white in JPEG. HDR gain maps are not carried over, here or by any
+  other edit, rotation included.
+- Live Photos produce a still. Videos are not supported.
+- Every control is present from the first frame, sized from the timeline's own dimensions.
 
 ---
 
@@ -1375,6 +1451,19 @@ assumptions (AGENTS.md).
 ---
 
 ## 21. Implementation Log
+
+### Crop, Adjust and Resize (2026-12-22)
+
+§13.5 describes the design. What was learned building it:
+
+- **Rotation no longer compounds re-encoding.** It adds a turn to the saved recipe and renders
+  from the original. Photos edited by another app still start from their current rendition.
+- **Checked in the simulator:** `PhotoLibraryEditTests` edits, reopens, re-edits and reverts a
+  JPEG, a HEIC and a Live Photo in the real photo library. It is off by default; see the file for
+  how to run it. The mock server covered replacing the server copy, the queued retry after
+  failed uploads, server-only photos and partners' photos.
+- **Not checked:** the time to save a 48 MP photo or a Live Photo on a phone, originals that are
+  only in iCloud, and a real Immich server.
 
 ### Sync and edit fixes: replacements, retries, trash, later edits (2026-11-15)
 
@@ -2098,7 +2187,8 @@ Two things this does not change. Rotation still re-encodes rather than flipping 
 flag — the deliberate D10 tradeoff that keeps Immich's server-side thumbnails correct. And
 because the edit reads the *current* rendition rather than the original, repeated rotations of
 one photo still compound generational loss; fixing that means handling our own adjustment data
-and rendering from the original each time, which is a separate change.
+and rendering from the original each time, which is a separate change. (Made on 2026-12-22:
+rotations now add to the photo's edit recipe, §13.5.)
 
 ### Why image rotation re-encodes (2026-08-23, corrected)
 

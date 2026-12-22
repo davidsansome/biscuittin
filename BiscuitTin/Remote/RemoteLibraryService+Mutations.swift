@@ -28,10 +28,7 @@ extension RemoteLibraryService {
 
         let client = try makeClient()
         let record = try await remoteRecord(for: immichID, client: client)
-        let rawFilename = record.fileName ?? "\(immichID).jpg"
-        let lastComponent = (rawFilename as NSString).lastPathComponent
-        let filename = (lastComponent.isEmpty || lastComponent == "." || lastComponent == "..")
-            ? "\(immichID).jpg" : lastComponent
+        let filename = Self.safeFilename(for: record, immichID: immichID)
 
         let downloaded = FileManager.default.temporaryDirectory
             .appendingPathComponent("remote-rotate-\(UUID().uuidString)-\(filename)")
@@ -51,6 +48,24 @@ extension RemoteLibraryService {
         try await replaceRemoteFile(oldID: immichID, fileURL: rotated, exportedFilename: filename,
                                     record: record, localIdentifier: nil, localModifiedAt: nil,
                                     width: nil, height: nil, swapDimensions: turns != 2)
+    }
+
+    /// Downloads an original to a temporary file the caller owns. Changes nothing on the server.
+    func downloadOriginal(immichID: String) async throws -> (fileURL: URL, filename: String) {
+        let client = try makeClient()
+        let record = try await remoteRecord(for: immichID, client: client)
+        let filename = Self.safeFilename(for: record, immichID: immichID)
+        let destination = FileManager.default.temporaryDirectory
+            .appendingPathComponent("remote-original-\(UUID().uuidString)-\(filename)")
+        try await client.downloadOriginal(id: immichID, to: destination)
+        return (destination, filename)
+    }
+
+    /// The server's file name reduced to something safe to use in a local path.
+    private static func safeFilename(for record: RemoteAssetRecord, immichID: String) -> String {
+        let lastComponent = ((record.fileName ?? "") as NSString).lastPathComponent
+        return (lastComponent.isEmpty || lastComponent == "." || lastComponent == "..")
+            ? "\(immichID).jpg" : lastComponent
     }
 
     /// The cached row for `immichID`, or the server's own description of the asset when there

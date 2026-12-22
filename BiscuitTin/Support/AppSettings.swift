@@ -7,6 +7,7 @@ final class AppSettings: @unchecked Sendable {
     private enum Key {
         static let grouping = "grid.grouping"
         static let columns = "grid.columns"
+        static let copySettings = "editor.copySettings"
         static let syncEnabled = "sync.enabled"
         static let syncScope = "sync.scope"
         static let syncScopeAnchor = "sync.scopeAnchor"
@@ -41,6 +42,16 @@ final class AppSettings: @unchecked Sendable {
         set {
             defaults.set(min(max(newValue, Self.minColumns), Self.maxColumns), forKey: Key.columns)
         }
+    }
+
+    // MARK: - Resized copies (§13.5)
+
+    var copySettings: CopySettings {
+        get {
+            defaults.data(forKey: Key.copySettings)
+                .flatMap { try? JSONDecoder().decode(CopySettings.self, from: $0) } ?? CopySettings()
+        }
+        set { defaults.set(try? JSONEncoder().encode(newValue), forKey: Key.copySettings) }
     }
 
     // MARK: - Sync (requirement 14, D17)

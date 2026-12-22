@@ -18,6 +18,8 @@ final class AppEnvironment: ObservableObject {
     let assetEditor: LocalAssetEditor
     let photoActions: PhotoActionService
     let shareService: ShareService
+    let photoCopies: PhotoCopyService
+    let photoEdits: PhotoEditService
     let rotators: RotatorRegistry
     let embeddingStore: EmbeddingStore
     let clipEncoder: CLIPEncoder
@@ -106,6 +108,10 @@ final class AppEnvironment: ObservableObject {
                                          resolver: resolver,
                                          remoteImages: remoteImages,
                                          exporter: exporter)
+        self.photoCopies = PhotoCopyService(resolver: resolver,
+                                            exporter: exporter,
+                                            remoteLibrary: remoteLibrary)
+        self.photoEdits = PhotoEditService(editor: editor, copies: photoCopies)
 
         let embeddingStore = EmbeddingStore(database: database)
         let clipEncoder = CLIPEncoder()

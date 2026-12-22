@@ -103,6 +103,13 @@ struct AssetStub: Hashable {
         return CLLocationCoordinate2D(latitude: Double(latitude), longitude: Double(longitude))
     }
 
+    /// The same asset after an edit changed its shape.
+    func resized(width: Int32, height: Int32) -> AssetStub {
+        AssetStub(id: id, captureDate: captureDate, hasLocal: hasLocal, hasRemote: hasRemote, kind: kind,
+                  durationSeconds: durationSeconds, pixelWidth: width, pixelHeight: height,
+                  latitude: latitude, longitude: longitude)
+    }
+
     var aspectRatio: CGFloat {
         guard pixelWidth > 0, pixelHeight > 0 else { return 1 }
         return CGFloat(pixelWidth) / CGFloat(pixelHeight)

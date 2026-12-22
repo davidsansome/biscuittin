@@ -12,7 +12,7 @@ final class ViewerPagerController: UIViewController {
     // MARK: - Dependencies
 
     /// Whose photos these are. The user's own can be rotated and deleted; a partner's (§22)
-    /// belong to someone else, so the viewer only looks, shares and shows info.
+    /// belong to someone else, so the viewer only looks, shares, makes copies and shows info.
     enum Library {
         case own
         case partner
@@ -202,6 +202,7 @@ final class ViewerPagerController: UIViewController {
         toolbar.onInfo = { [weak self] in self?.showInfo() }
         toolbar.onRotateLeft = { [weak self] in self?.rotateCurrent(clockwise: false) }
         toolbar.onRotateRight = { [weak self] in self?.rotateCurrent(clockwise: true) }
+        toolbar.onEdit = { [weak self] in self?.editCurrent() }
         toolbar.onDelete = { [weak self] in self?.deleteCurrent() }
         toolbar.onShare = { [weak self] in self?.shareCurrent() }
         toolbar.setEditingAvailable(library == .own)
@@ -338,6 +339,7 @@ final class ViewerPagerController: UIViewController {
         guard items.indices.contains(currentIndex) else { return }
         let stub = items[currentIndex]
         toolbar.setRotationAvailable(env.photoActions.canRotate(stub.kind))
+        toolbar.setEditAvailable(stub.kind != .video)
         currentCell()?.setChromeVisible(isChromeVisible, animated: false)
         currentCell()?.setCurrentPage(true)
         updateLiveTextState()
@@ -525,6 +527,21 @@ final class ViewerPagerController: UIViewController {
         }
     }
 
+    // MARK: - Edit (§13.5)
+
+    private func editCurrent() {
+        guard items.indices.contains(currentIndex), presentedViewController == nil else { return }
+        let stub = items[currentIndex]
+        guard stub.kind != .video else { return }
+        let editor = PhotoEditorController(stub: stub,
+                                           placeholder: currentCell()?.displayedImageView?.image,
+                                           canEdit: library == .own,
+                                           env: env,
+                                           loadAsset: { [weak self] in await self?.asset(for: stub) },
+                                           onSave: { [weak self] in await self?.editSaved($0) })
+        present(PhotoEditorController.presentable(editor), animated: true)
+    }
+
     private func shareCurrent() {
         guard items.indices.contains(currentIndex) else { return }
         let stub = items[currentIndex]
@@ -612,6 +629,27 @@ final class ViewerPagerController: UIViewController {
         collectionView.setContentOffset(
             CGPoint(x: CGFloat(currentIndex) * collectionView.bounds.width, y: 0), animated: false)
         activateCurrentPage()
+    }
+
+    /// Shows a saved edit, then brings the server's copy up to date in the background.
+    private func editSaved(_ session: EditSession) async {
+        guard !session.savesAsNewPhoto else {
+            Toast.show("Saved as a new photo", in: view)
+            return
+        }
+        let id = session.asset.id
+        await env.photoActions.refreshAfterEdit(id)
+        if let index = items.firstIndex(where: { $0.id == id }) { reloadPageAfterEdit(at: index) }
+        Task { [weak self, env] in
+            do {
+                try await env.photoActions.pushEdit(of: session.asset)
+            } catch {
+                Log.device("ui", "edited photo not pushed to the server: \(error)")
+                guard let self else { return }
+                Toast.show("Saved on this \(DeviceName.current), but the copy on Immich couldn’t be updated yet.",
+                           in: self.view)
+            }
+        }
     }
 
     private func reloadPageAfterEdit(at index: Int) {

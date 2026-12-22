@@ -33,11 +33,15 @@ extension RemoteLibraryService {
                                     uploadedID: uploadedID, uploadedChecksum: uploadedChecksum)
     }
 
-    /// Queues a push of the local rendition for an asset whose upload finished after it was
-    /// edited — the server holds the pre-edit bytes, and nothing else would ever correct them.
-    func enqueueLocalReconcile(localIdentifier: String, immichID: String, mediaKind: MediaKind) async throws {
+    /// Queues a push of the local rendition: for an edit whose push failed, or for an asset whose
+    /// upload finished after it was edited — the server holds the pre-edit bytes, and nothing
+    /// else would ever correct them. `.rotation` covers every edit here, since the row says only
+    /// "make the server match this device".
+    func enqueueLocalReconcile(localIdentifier: String, immichID: String, mediaKind: MediaKind,
+                               uploadedID: String? = nil, uploadedChecksum: String? = nil) async throws {
         try await upsertPendingEdit(localIdentifier: localIdentifier, immichID: immichID,
-                                    editType: .rotation, mediaKind: mediaKind, payload: nil)
+                                    editType: .rotation, mediaKind: mediaKind, payload: nil,
+                                    uploadedID: uploadedID, uploadedChecksum: uploadedChecksum)
     }
 
     private func upsertPendingEdit(localIdentifier: String?,

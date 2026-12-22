@@ -4,19 +4,34 @@ import UniformTypeIdentifiers
 
 /// Applies edits to the device photo library (DESIGN.md §8).
 ///
-/// Rotation is committed through PhotoKit's content-editing flow, which keeps the original
-/// recoverable ("Revert" in Photos) and lets successive rotations stack.
+/// Edits are committed through PhotoKit's content-editing flow, which keeps the original
+/// recoverable ("Revert" in Photos). Photos also store what was done to them (`SavedEdit`), so a
+/// later edit or rotation starts from the original again and nothing is re-encoded twice.
 final class LocalAssetEditor: @unchecked Sendable {
     static let adjustmentFormatIdentifier = "dev.biscuittin.rotate"
     static let adjustmentFormatVersion = "1"
 
     func applyRotation(asset: PHAsset, clockwise: Bool, rotator: any AssetRotator) async throws {
-        let input = try await contentEditingInput(for: asset)
+        let editing = try await beginEditing(asset)
+        if var recipe = editing.recipe {
+            recipe.rotate(clockwise: clockwise)
+            try await apply(recipe, to: editing.asset, input: editing.input, startsFromOriginal: true)
+            return
+        }
+
+        let input = editing.input
         let output = PHContentEditingOutput(contentEditingInput: input)
-        output.adjustmentData = PHAdjustmentData(
-            formatIdentifier: Self.adjustmentFormatIdentifier,
-            formatVersion: Self.adjustmentFormatVersion,
-            data: Data([clockwise ? 1 : 0]))
+        if rotator.supportedKind == .video {
+            output.adjustmentData = PHAdjustmentData(
+                formatIdentifier: Self.adjustmentFormatIdentifier,
+                formatVersion: Self.adjustmentFormatVersion,
+                data: Data([clockwise ? 1 : 0]))
+        } else {
+            var recipe = EditRecipe()
+            recipe.rotate(clockwise: clockwise)
+            output.adjustmentData = try Self.adjustmentData(
+                SavedEdit(recipe: recipe, startsFromOriginal: editing.startsFromOriginal))
+        }
 
         if let livePhotoRotator = rotator as? LivePhotoRotator {
             // Live Photos are written through PhotoKit's own editing context, which keeps the
@@ -32,11 +47,87 @@ final class LocalAssetEditor: @unchecked Sendable {
             defer { try? FileManager.default.removeItem(at: producedURL) }
             try Self.moveOrCopy(from: producedURL, to: destination)
         }
+        try await commit(output, to: asset)
+    }
 
+    // MARK: - Recipes (§13.5)
+
+    struct Editing {
+        let asset: PHAsset
+        /// Holds the original when `recipe` is set, otherwise the photo as it looks now.
+        let input: PHContentEditingInput
+        /// The saved edit to continue from, if there is one that can be replayed.
+        let recipe: EditRecipe?
+        let startsFromOriginal: Bool
+    }
+
+    func beginEditing(_ asset: PHAsset) async throws -> Editing {
+        // Fetched fresh: a cached object's `hasAdjustments` can predate the latest edit.
+        let asset = PHAsset.fetchAssets(withLocalIdentifiers: [asset.localIdentifier], options: nil)
+            .firstObject ?? asset
+        let input = try await contentEditingInput(for: asset)
+        let recipe = input.adjustmentData.flatMap(Self.replayableRecipe)
+        return Editing(asset: asset, input: input, recipe: recipe,
+                       startsFromOriginal: recipe != nil || !asset.hasAdjustments)
+    }
+
+    /// Makes `recipe`, applied to `input`, the photo's current version.
+    func apply(_ recipe: EditRecipe, to asset: PHAsset, input: PHContentEditingInput,
+               startsFromOriginal: Bool) async throws {
+        if recipe.isIdentity {
+            // Without a recipe the input is the photo as it already is.
+            guard startsFromOriginal, asset.hasAdjustments else { return }
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest(for: asset).revertAssetContentToOriginal()
+            }
+            return
+        }
+
+        let output = PHContentEditingOutput(contentEditingInput: input)
+        output.adjustmentData = try Self.adjustmentData(
+            SavedEdit(recipe: recipe, startsFromOriginal: startsFromOriginal))
+
+        if input.livePhoto != nil {
+            guard let context = PHLivePhotoEditingContext(livePhotoEditingInput: input) else {
+                throw RotationError.missingImageSource
+            }
+            context.frameProcessor = { frame, _ in EditRenderer.apply(recipe, to: frame.image) }
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                context.saveLivePhoto(to: output) { success, error in
+                    if success { continuation.resume() }
+                    else { continuation.resume(throwing: error ?? RotationError.renderFailed) }
+                }
+            }
+        } else {
+            guard let source = input.fullSizeImageURL else { throw RotationError.missingImageSource }
+            let (destination, type) = renditionTarget(for: input, output: output)
+            // Detached: rendering a large photo must not hold up the caller's actor.
+            let produced = try await Task.detached(priority: .userInitiated) {
+                try EditRenderer.write(recipe, source: source, type: type, keepsIdentity: true)
+            }.value
+            defer { try? FileManager.default.removeItem(at: produced) }
+            try Self.moveOrCopy(from: produced, to: destination)
+        }
+        try await commit(output, to: asset)
+    }
+
+    private func commit(_ output: PHContentEditingOutput, to asset: PHAsset) async throws {
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetChangeRequest(for: asset)
             request.contentEditingOutput = output
         }
+    }
+
+    private static func adjustmentData(_ edit: SavedEdit) throws -> PHAdjustmentData {
+        PHAdjustmentData(formatIdentifier: SavedEdit.formatIdentifier,
+                         formatVersion: SavedEdit.formatVersion,
+                         data: try JSONEncoder().encode(edit))
+    }
+
+    private static func replayableRecipe(_ data: PHAdjustmentData) -> EditRecipe? {
+        SavedEdit.decode(formatIdentifier: data.formatIdentifier, formatVersion: data.formatVersion,
+                         data: data.data)
+            .flatMap { $0.startsFromOriginal ? $0.recipe : nil }
     }
 
     /// Moves `source` to `destination` without loading the file into RAM, falling back to a
@@ -50,7 +141,6 @@ final class LocalAssetEditor: @unchecked Sendable {
             try fm.copyItem(at: source, to: destination)
         }
     }
-
 
     /// Chooses where and in what container to write the edited rendition.
     ///
@@ -82,16 +172,15 @@ final class LocalAssetEditor: @unchecked Sendable {
 
     /// Requests an editing session.
     ///
-    /// `canHandleAdjustmentData` deliberately returns false: PhotoKit then hands us the
-    /// *currently rendered* image rather than the untouched original, so each rotation composes
-    /// on the last one. Returning true would require re-deriving the full edit stack ourselves.
+    /// PhotoKit hands over the untouched original only for an edit this app can replay in full.
+    /// For any other edit it hands over the photo as it looks now, so new changes go on top.
     private func contentEditingInput(for asset: PHAsset) async throws -> PHContentEditingInput {
         let box = CancellableRequestBox<PHContentEditingInputRequestID>()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let options = PHContentEditingInputRequestOptions()
                 options.isNetworkAccessAllowed = true
-                options.canHandleAdjustmentData = { _ in false }
+                options.canHandleAdjustmentData = { Self.replayableRecipe($0) != nil }
                 let requestID = asset.requestContentEditingInput(with: options) { input, info in
                     if let input {
                         continuation.resume(returning: input)

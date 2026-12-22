@@ -646,6 +646,10 @@ actor RequestRecorder {
         stubs[Self.key(method, path)] = (status, Data(json.utf8))
     }
 
+    func stub(method: String? = nil, path: String, data: Data) {
+        stubs[Self.key(method, path)] = (200, data)
+    }
+
     /// Served once each, in order, before falling back to `stub(path:)`.
     func enqueue(method: String? = nil, path: String, json: String, status: Int = 200) {
         queued[Self.key(method, path), default: []].append((status, Data(json.utf8)))
