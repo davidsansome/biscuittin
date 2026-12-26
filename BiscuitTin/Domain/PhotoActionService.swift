@@ -92,19 +92,23 @@ actor PhotoActionService {
     private let maxConcurrency = 3
 
     private let remoteLibrary: RemoteLibraryService?
+    /// Stops the uploads of these photos.
+    private let cancelUploads: @Sendable ([String]) async -> Void
 
     init(timelineStore: TimelineStore,
          resolver: PHAssetResolver,
          editor: LocalAssetEditor,
          registry: RotatorRegistry = .v1,
          imageLoader: ImageLoader,
-         remoteLibrary: RemoteLibraryService? = nil) {
+         remoteLibrary: RemoteLibraryService? = nil,
+         cancelUploads: @escaping @Sendable ([String]) async -> Void = { _ in }) {
         self.timelineStore = timelineStore
         self.resolver = resolver
         self.editor = editor
         self.registry = registry
         self.imageLoader = imageLoader
         self.remoteLibrary = remoteLibrary
+        self.cancelUploads = cancelUploads
     }
 
     nonisolated func canRotate(_ kind: MediaKind) -> Bool { registry.canRotate(kind) }
@@ -368,7 +372,9 @@ actor PhotoActionService {
         }
 
         // Looked up again: an upload can finish while the system's confirmation is on screen.
-        if let remoteLibrary, let copies = try? await remoteLibrary.serverCopies(of: localIdentifiers) {
+        if !localIdentifiers.isEmpty, let remoteLibrary {
+            let copies = (try? await remoteLibrary.noteLocalDeletion(of: localIdentifiers)) ?? [:]
+            await cancelUploads(localIdentifiers)
             immichIDs = Array(Set(immichIDs).union(copies.values.joined()))
             let uploadedMeanwhile = localOnly.filter { copies[$0.localIdentifier ?? ""] != nil }
             localOnly.removeAll(where: uploadedMeanwhile.contains)

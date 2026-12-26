@@ -25,6 +25,43 @@ extension RemoteLibraryService {
         return try database.writer().read { db in try Self.serverCopies(of: localIdentifiers, in: db) }
     }
 
+    /// Forgets photos just deleted from this device, and returns the server's copies of them. For
+    /// one still uploading, `claimDeletedUpload` catches the new copy when it lands.
+    func noteLocalDeletion(of localIdentifiers: [String]) throws -> [String: [String]] {
+        guard !hasNoCache, !localIdentifiers.isEmpty else { return [:] }
+        return try database.writer().write { db in
+            let copies = try Self.serverCopies(of: localIdentifiers, in: db)
+            for identifier in localIdentifiers {
+                // Without its rows, a photo recovered from Recently Deleted is backed up afresh.
+                let state = try String.fetchOne(db, sql: "SELECT state FROM backup_state WHERE local_identifier = ?",
+                                                arguments: [identifier])
+                try db.execute(sql: "DELETE FROM backup_state WHERE local_identifier = ?", arguments: [identifier])
+                try MotionQueue.forget(db, identifier)
+                try db.execute(sql: "UPDATE facet_links SET local_identifier = NULL WHERE local_identifier = ?",
+                               arguments: [identifier])
+                // Even with a copy known: a sync can report the new asset before the upload does.
+                if state == BackupStateRecord.State.uploading.rawValue {
+                    try db.execute(sql: "INSERT OR REPLACE INTO deleted_uploads (local_identifier, deleted_at) VALUES (?, ?)",
+                                   arguments: [identifier, Date().timeIntervalSince1970])
+                }
+            }
+            try db.execute(sql: "DELETE FROM facet_links WHERE local_identifier IS NULL AND immich_id IS NULL")
+            return copies
+        }
+    }
+
+    /// Whether the photo behind a finished upload was deleted while it was on its way. If so, the
+    /// new asset is marked for deletion instead of being linked.
+    static func claimDeletedUpload(_ db: Database, localIdentifier: String,
+                                   response: Immich.UploadResponse?) throws -> Bool {
+        guard try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM deleted_uploads WHERE local_identifier = ?)",
+                                arguments: [localIdentifier]) == true else { return false }
+        try db.execute(sql: "DELETE FROM deleted_uploads WHERE local_identifier = ?", arguments: [localIdentifier])
+        // A duplicate was on the server before this upload, so it is not this photo's to delete.
+        if let response, response.status == "created" { try noteDeleted(db, response.id) }
+        return true
+    }
+
     static func serverCopies(of localIdentifiers: [String], in db: Database) throws -> [String: [String]] {
         var copies = [String: [String]]()
         for start in stride(from: 0, to: localIdentifiers.count, by: 500) {

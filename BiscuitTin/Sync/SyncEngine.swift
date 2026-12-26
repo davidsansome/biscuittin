@@ -167,6 +167,12 @@ actor SyncEngine {
         await uploader.cancelAll()
     }
 
+    /// For photos that have been deleted. Best effort: the server may have one already, which
+    /// `record` then deals with.
+    func cancelUploads(of localIdentifiers: [String]) async {
+        await uploader.cancel(localIdentifiers: Set(localIdentifiers))
+    }
+
     /// Why uploads cannot use the network right now, or nil when they can.
     private var networkWait: BackupStatusStore.Phase? {
         if !network.isSatisfied { return .waitingForNetwork }
@@ -399,6 +405,8 @@ actor SyncEngine {
     /// Step 1: make sure every local asset has a backup_state row, honouring the scope, and
     /// notice uploaded assets edited since their bytes were read.
     private func enumerateLibrary() async throws {
+        // Before the fetch, so a photo deleted since is not taken for one that came back.
+        let startedAt = Date()
         let fetch = localLibrary.fetchAllAssets()
         var rows: [BackupQueue.LibraryRow] = []
         rows.reserveCapacity(fetch.count)
@@ -412,7 +420,7 @@ actor SyncEngine {
         let anchor = scope.anchor
         let writer = try database.writer()
         let result = try await writer.write { db in
-            try BackupQueue.applyLibraryScan(db, rows: rows, anchor: anchor, now: Date())
+            try BackupQueue.applyLibraryScan(db, rows: rows, anchor: anchor, now: startedAt)
         }
         if !result.edited.isEmpty || !result.requeued.isEmpty {
             resolver.invalidate(result.edited + result.requeued)
@@ -539,6 +547,10 @@ actor SyncEngine {
                 // copy is taken out of the trash. If that fails the photo stays pending.
                 if result.isTrashed == true {
                     guard let assetID = result.assetId else { continue }   // the upload settles it
+                    // Its photo may have been deleted meanwhile, and the copy trashed with it.
+                    guard try await writer.read({ db in
+                        try BackupStateRecord.filter(sql: "local_identifier = ?", arguments: [result.id]).fetchCount(db) > 0
+                    }) else { continue }
                     do {
                         try await remoteLibrary.restoreFromTrash(ids: [assetID], client: client)
                     } catch {
@@ -763,8 +775,15 @@ actor SyncEngine {
             let writer = try database.writer()
             // An edit made meanwhile may have sent its own video with its new still. This one
             // is out of date then, and must not be linked over it.
-            guard try await writer.read({ db in try MotionQueue.entry(db, identifier)?.state }) == .uploading
-            else { return }
+            let state = try await writer.read { db in try MotionQueue.entry(db, identifier)?.state }
+            guard state == .uploading else {
+                if state == nil, response.status == "created" {
+                    // The photo was deleted meanwhile, and nothing else would ever remove this.
+                    try await writer.write { db in try RemoteLibraryService.noteDeleted(db, response.id) }
+                    try? await remoteLibrary.sendDeletions()
+                }
+                return
+            }
             let motionID = response.id
             guard let stillID = try await remoteLibrary.immichID(forLocalIdentifier: identifier) else {
                 await updateMotion(of: ticket.signInID) { db in try MotionQueue.markOwed(db, identifier, motionID: motionID, now: Date()) }
@@ -815,7 +834,7 @@ actor SyncEngine {
 
     /// Writes an exported file's multipart body and hands it to the upload daemon.
     private func enqueue(_ export: LocalAssetExporter.Export, identifier: String, deviceAssetID: String,
-                         isMotion: Bool, modifiedBeforeExport: Date?, client: ImmichClient) async throws -> Int64 {
+                         isMotion: Bool, modifiedBeforeExport: Date?, client: ImmichClient) async throws -> Int64? {
         let signInID = runSignInID
         let (unrestricted, bodyURL) = try await client.makeUploadRequest(
             fileURL: export.fileURL,
@@ -843,6 +862,16 @@ actor SyncEngine {
         let uploadServerURL = session.baseURL
         let uploadStartedAt = ContinuousClock.now
         do {
+            // Deleted while exporting, so with no transfer yet for the delete to cancel.
+            guard try await database.writer().read({ db in
+                isMotion
+                    ? try MotionQueue.entry(db, identifier)?.state == .uploading
+                    : try BackupStateRecord.filter(sql: "local_identifier = ? AND state = 'uploading'",
+                                                   arguments: [identifier]).fetchCount(db) > 0
+            }) else {
+                try? FileManager.default.removeItem(at: bodyURL)
+                return nil
+            }
             // Signed out while exporting: the request carries the old credential.
             try checkStillWanted()
             // Signed in again since the run began: the request may pair one sign-in's credential
@@ -872,6 +901,7 @@ actor SyncEngine {
             return
         }
         let enqueued = enqueuedUploads.removeValue(forKey: ticket.key)
+        if ticket.isMotion != true, await settleDeletedPhoto(outcome) { return }
         var refill = true
         switch outcome.result {
         case let .success(response) where ticket.isMotion == true:
@@ -901,6 +931,8 @@ actor SyncEngine {
                 let isRecorded = try await writer.write { [session] db -> Bool in
                     // Signing out wipes the cache, perhaps since the check above.
                     guard ticket.signInID == nil || ticket.signInID == session.signInID else { return false }
+                    guard try !RemoteLibraryService.claimDeletedUpload(db, localIdentifier: identifier,
+                                                                       response: response) else { return false }
                     try RemoteLibraryService.forgetDeletion(db, of: response.id)
                     try Self.markUploaded(db, ticket)
                     try db.execute(sql: """
@@ -914,6 +946,7 @@ actor SyncEngine {
                 }
                 guard isRecorded else {
                     await release(ticket)
+                    try? await remoteLibrary.sendDeletions()
                     await finishRecording(refill: true)
                     return
                 }
@@ -971,6 +1004,20 @@ actor SyncEngine {
         } catch {
             Log.sync.error("Couldn't requeue an upload: \(error.localizedDescription, privacy: .public)")
         }
+    }
+
+    /// Handles the outcome of an upload whose photo has since been deleted. Returns whether it was.
+    private func settleDeletedPhoto(_ outcome: BackgroundUploader.Outcome) async -> Bool {
+        let identifier = outcome.ticket.localIdentifier
+        let response = try? outcome.result.get()
+        guard let writer = try? database.writer(),
+              (try? await writer.write({ db in
+                  try RemoteLibraryService.claimDeletedUpload(db, localIdentifier: identifier, response: response)
+              })) == true else { return false }
+        // Queued already, so a failure here only delays it.
+        try? await remoteLibrary.sendDeletions()
+        await finishRecording(refill: true)
+        return true
     }
 
     /// The common end of `record`, however the upload ended.

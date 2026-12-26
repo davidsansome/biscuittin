@@ -1577,6 +1577,9 @@ From a full review of the app. Each was reproduced in a test or traced in the co
 - **Deleting a photo just after its upload finished left the server's copy.** The delete relied
   on the timeline, which hears of an upload a couple of seconds late, and looked before the
   system's confirmation. It now reads the links themselves, again after the confirmation.
+- **A photo deleted while uploading came back.** The upload carried on and was then linked as a
+  backup. Deleting now cancels it, and if it lands anyway `deleted_uploads` has the server's new
+  copy deleted. A photo recovered from Recently Deleted is backed up again.
 
 ### Live Photos (2026-12-22)
 

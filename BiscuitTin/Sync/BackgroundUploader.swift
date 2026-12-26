@@ -127,6 +127,13 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         for task in await session.allTasks { task.cancel() }
     }
 
+    func cancel(localIdentifiers: Set<String>) async {
+        for task in await session.allTasks {
+            guard let ticket = Self.ticket(of: task), localIdentifiers.contains(ticket.localIdentifier) else { continue }
+            task.cancel()
+        }
+    }
+
     /// Deletes bodies no live task will read: left by a process that was killed between
     /// writing a body and enqueueing it. Call only when nothing is being enqueued.
     func removeOrphanedBodies() async {

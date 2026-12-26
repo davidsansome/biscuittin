@@ -890,6 +890,7 @@ actor RemoteLibraryService {
         try db.execute(sql: "DELETE FROM motion_replacements")
         try db.execute(sql: "DELETE FROM replaced_assets")
         try db.execute(sql: "DELETE FROM deleted_assets")
+        try db.execute(sql: "DELETE FROM deleted_uploads")
         try MotionQueue.requeue(db)
     }
 

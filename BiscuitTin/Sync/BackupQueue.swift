@@ -114,6 +114,18 @@ enum BackupQueue {
         }
         let uploaded = BackupStateRecord.State.uploaded.rawValue
         var result = ScanResult()
+        // Recovered from Recently Deleted: its next upload is wanted.
+        let deleted = try Set(String.fetchAll(db, sql: "SELECT local_identifier FROM deleted_uploads WHERE deleted_at < ?",
+                                              arguments: [now.timeIntervalSince1970]))
+        // Deleted since the library was read, so not in it any more.
+        let justDeleted = try Set(String.fetchAll(db, sql: "SELECT local_identifier FROM deleted_uploads WHERE deleted_at >= ?",
+                                                  arguments: [now.timeIntervalSince1970]))
+        let rows = justDeleted.isEmpty ? rows : rows.filter { !justDeleted.contains($0.identifier) }
+        if !deleted.isEmpty {
+            for row in rows where deleted.contains(row.identifier) {
+                try db.execute(sql: "DELETE FROM deleted_uploads WHERE local_identifier = ?", arguments: [row.identifier])
+            }
+        }
         try MotionQueue.noteLivePhotos(db, rows.filter { $0.kind == .livePhoto }.map(\.identifier), now: now)
 
         for row in rows {

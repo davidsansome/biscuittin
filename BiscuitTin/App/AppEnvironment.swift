@@ -105,7 +105,8 @@ final class AppEnvironment: ObservableObject {
                                                editor: editor,
                                                registry: rotators,
                                                imageLoader: imageLoader,
-                                               remoteLibrary: remoteLibrary)
+                                               remoteLibrary: remoteLibrary,
+                                               cancelUploads: { await syncEngine.cancelUploads(of: $0) })
         self.shareService = ShareService(timelineStore: timelineStore,
                                          resolver: resolver,
                                          remoteImages: remoteImages,

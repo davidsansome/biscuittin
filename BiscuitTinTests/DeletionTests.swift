@@ -86,6 +86,74 @@ final class DeletionTests: XCTestCase {
         XCTAssertEqual(fixture.server.trashed, ["a"])
     }
 
+    private func queueUpload(_ identifier: String, state: BackupStateRecord.State = .uploading) async throws {
+        try await fixture.database.writer().write { db in
+            try BackupStateRecord(localIdentifier: identifier, checksumHex: "up", state: state).insert(db)
+        }
+    }
+
+    private func finishUpload(_ identifier: String, id: String, status: String = "created") async {
+        fixture.server.add(id, .init(checksum: "up"))
+        let ticket = BackgroundUploader.Ticket(localIdentifier: identifier, checksumHex: "up", filename: "IMG.JPG",
+                                               byteCount: 1, bodyFilename: "x", modifiedBeforeExport: nil)
+        await fixture.makeEngine().record(.init(ticket: ticket, result: .success(.init(id: id, status: status))))
+    }
+
+    func testAnUploadLandingAfterTheDeleteIsRemoved() async throws {
+        try await queueUpload("L1")
+        let copies = try await fixture.service.noteLocalDeletion(of: ["L1"])
+        XCTAssertEqual(copies, [:])
+        await finishUpload("L1", id: "late")
+        XCTAssertEqual(fixture.server.live, [])
+        let links = try await fixture.service.serverCopies(of: ["L1"])
+        XCTAssertEqual(links, [:])
+    }
+
+    /// Control: the same upload is kept and linked when the photo was not deleted.
+    func testAnOrdinaryUploadIsLinked() async throws {
+        try await queueUpload("L1")
+        await finishUpload("L1", id: "up1")
+        XCTAssertEqual(fixture.server.live, ["up1"])
+        let links = try await fixture.service.serverCopies(of: ["L1"])
+        XCTAssertEqual(links, ["L1": ["up1"]])
+    }
+
+    /// The server already had that picture before this photo was sent.
+    func testADuplicateIsNotDeletedWithThePhoto() async throws {
+        try await queueUpload("L1")
+        _ = try await fixture.service.noteLocalDeletion(of: ["L1"])
+        await finishUpload("L1", id: "older", status: "duplicate")
+        XCTAssertEqual(fixture.server.live, ["older"])
+    }
+
+    /// The scan read the library before the delete.
+    func testAScanAlreadyUnderWayDoesNotQueueItAgain() async throws {
+        try await queueUpload("L1")
+        let startedAt = Date()
+        _ = try await fixture.service.noteLocalDeletion(of: ["L1"])
+        let row = BackupQueue.LibraryRow(identifier: "L1", created: Date(), modified: Date(), kind: .image)
+        _ = try await fixture.database.writer().write { db in
+            try BackupQueue.applyLibraryScan(db, rows: [row], anchor: nil, now: startedAt)
+        }
+        let state = try await fixture.backupState("L1")
+        XCTAssertNil(state)
+        await finishUpload("L1", id: "late")
+        XCTAssertEqual(fixture.server.live, [])
+    }
+
+    func testAPhotoRecoveredFromRecentlyDeletedIsBackedUpAgain() async throws {
+        try await queueUpload("L1")
+        _ = try await fixture.service.noteLocalDeletion(of: ["L1"])
+        let row = BackupQueue.LibraryRow(identifier: "L1", created: Date(), modified: Date(), kind: .image)
+        _ = try await fixture.database.writer().write { db in
+            try BackupQueue.applyLibraryScan(db, rows: [row], anchor: nil, now: Date().addingTimeInterval(1))
+        }
+        await finishUpload("L1", id: "again")
+        XCTAssertEqual(fixture.server.live, ["again"])
+        let state = try await fixture.backupState("L1")
+        XCTAssertEqual(state?.state, "uploaded")
+    }
+
     /// Waiting cannot fix a refusal, so the photo must stay where the user can see it.
     func testRefusedDeleteIsReportedAndNotHidden() async throws {
         try await fixture.seed("a", checksum: "aa")

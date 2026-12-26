@@ -290,6 +290,15 @@ final class AppDatabase: @unchecked Sendable {
             }
         }
 
+        migrator.registerMigration("v11-deleted-uploads") { db in
+            // Photos deleted here while their upload might still land. The upload's outcome can
+            // reach a later process, so this has to outlive the one that deleted them.
+            try db.create(table: "deleted_uploads") { t in
+                t.primaryKey("local_identifier", .text)
+                t.column("deleted_at", .double).notNull()
+            }
+        }
+
         return migrator
     }
 }
