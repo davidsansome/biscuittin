@@ -134,6 +134,29 @@ actor SyncEngine {
         await kick()
     }
 
+    /// Turns backup off and forgets what it covered, on leaving an account. The next one may be
+    /// someone else's, and must not start receiving this library without being asked for it.
+    ///
+    /// The first half takes effect at once, whatever happens to the screen that asked.
+    nonisolated func disableForSignOut() {
+        settings.syncEnabled = false
+        settings.forgetSyncScope()
+    }
+
+    /// The second half. A run in progress is told to stop but not waited for, as it may be
+    /// fetching a large original from iCloud; it checks before it queues or records anything.
+    func stopForSignOut() async {
+        disableForSignOut()   // again: enabling it may have been on its way here
+        rerunRequested = false
+        pendingRefill?.cancel()
+        currentRun?.cancel()
+        clearServerPause()
+        await cancelUploads()
+        await status.setError(nil)
+        await status.setPhase(.idle)
+        await publishStatus(uploading: false)
+    }
+
     /// Stops the transfers the daemon holds. They return to the queue for the next run.
     func cancelUploads() async {
         enqueuedUploads.removeAll()
@@ -149,6 +172,7 @@ actor SyncEngine {
 
     /// Turning sync on requires a scope choice; the settings screen asks for one (D17).
     func setEnabled(_ enabled: Bool, scope newScope: SyncScope?) async {
+        guard !enabled || session.isConfigured else { return }
         settings.syncEnabled = enabled
         if let newScope { settings.syncScope = newScope }
 
@@ -486,6 +510,8 @@ actor SyncEngine {
             throw error
         }
         onServerReachable?()
+        // Signed out while waiting: the cache now belongs to no account, or another one.
+        try checkStillWanted()
 
         var duplicates: [(id: String, assetID: String?)] = []
         var accepted: [String] = []
@@ -507,6 +533,7 @@ actor SyncEngine {
                     do {
                         try await remoteLibrary.restoreFromTrash(ids: [assetID], client: client)
                     } catch {
+                        try checkStillWanted()
                         Log.sync.info("Couldn't restore trashed duplicate \(result.id, privacy: .public): \(error.localizedDescription, privacy: .public)")
                         continue
                     }
@@ -518,6 +545,7 @@ actor SyncEngine {
         }
 
         guard !duplicates.isEmpty || !accepted.isEmpty || !rejectedOther.isEmpty else { return false }
+        try checkStillWanted()
 
         let now = Date().timeIntervalSince1970
         let linked = try await writer.write { db -> Bool in
@@ -556,6 +584,12 @@ actor SyncEngine {
         return linked
     }
 
+    /// Every wait in a run can outlast the sign-in it began under, or the user's wish for backup.
+    private func checkStillWanted() throws {
+        try Task.checkCancellation()
+        guard isEnabled else { throw CancellationError() }
+    }
+
     /// Step 4: hand what is left to the upload daemon, within the queue's bounds. Returns how
     /// many it queued.
     private func uploadPending() async throws -> Int {
@@ -584,7 +618,7 @@ actor SyncEngine {
                 try await mark(identifier, state: .ineligible, error: "Asset no longer exists")
                 continue
             }
-            if let bytes = await enqueueUpload(asset: asset, identifier: identifier, client: client) {
+            if let bytes = try await enqueueUpload(asset: asset, identifier: identifier, client: client) {
                 queued += 1
                 queuedBytes += bytes
             }
@@ -633,6 +667,7 @@ actor SyncEngine {
             // the still may have been paired since the last sync, by the official app or by
             // the server itself.
             let still = try await client.assetInfo(id: stillID)
+            try checkStillWanted()
             if still.livePhotoVideoId != nil {
                 try await writer.write { db in
                     try MotionQueue.markDone(db, identifier, motionID: nil, now: Date())
@@ -653,6 +688,7 @@ actor SyncEngine {
                 try MotionQueue.markUnavailable(db, identifier, error: "This Live Photo has no video.", now: Date())
             }
         } catch {
+            try checkStillWanted()
             if await settleMotionFailure(identifier, error: error) != .item { throw error }
         }
         return nil
@@ -736,7 +772,7 @@ actor SyncEngine {
     /// Exports the original, writes its multipart body and queues it. Returns the original's
     /// size once queued; the outcome arrives later, in `record`.
     private func enqueueUpload(asset: PHAsset, identifier: String,
-                               client: ImmichClient) async -> Int64? {
+                               client: ImmichClient) async throws -> Int64? {
         do {
             try await mark(identifier, state: .uploading, error: nil)
             let modifiedBeforeExport = asset.modificationDate
@@ -745,6 +781,8 @@ actor SyncEngine {
             return try await enqueue(export, identifier: identifier, deviceAssetID: identifier,
                                      isMotion: false, modifiedBeforeExport: modifiedBeforeExport, client: client)
         } catch {
+            // PhotoKit reports a cancelled export as a failure of the photo.
+            try checkStillWanted()
             if case LocalAssetExporter.ExportError.noResource = error {
                 try? await mark(identifier, state: .ineligible, error: error.userMessage)
             } else {
@@ -782,6 +820,8 @@ actor SyncEngine {
         let uploadServerURL = session.baseURL
         let uploadStartedAt = ContinuousClock.now
         do {
+            // Signed out while exporting: the request carries the old credential.
+            try checkStillWanted()
             try uploader.enqueue(request, bodyURL: bodyURL, ticket: ticket)
         } catch {
             try? FileManager.default.removeItem(at: bodyURL)

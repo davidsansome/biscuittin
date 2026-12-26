@@ -1540,6 +1540,9 @@ From a full review of the app. Each was reproduced in a test or traced in the co
   earlier versions are deleted at launch.
 - **Sign Out left the session alive on the server.** Sign Out and Remove Server Data now call
   `POST /auth/logout` for a session token, without waiting for it. API keys are left alone.
+- **Sign Out left backup on**, against §13, so signing in to another account started sending it
+  this device's library. Sign Out and Remove Server Data now turn backup off, and the next sign-in
+  asks what to back up. The library scan re-applies that choice to photos already in the queue.
 
 ### Live Photos (2026-12-22)
 

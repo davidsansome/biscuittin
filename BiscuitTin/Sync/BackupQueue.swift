@@ -97,6 +97,14 @@ enum BackupQueue {
     /// Slack for the `Date` → `Double` round trip.
     static let modificationTolerance: TimeInterval = 0.5
 
+    private static func setState(_ db: Database, _ identifier: String, _ state: BackupStateRecord.State,
+                                 now: Date) throws {
+        try db.execute(sql: """
+            UPDATE backup_state SET state = ?, retry_count = 0, next_attempt_at = 0, last_error = NULL, updated_at = ?
+            WHERE local_identifier = ?
+            """, arguments: [state.rawValue, now.timeIntervalSince1970, identifier])
+    }
+
     /// Brings backup_state in line with the library: adds rows for new assets and notices
     /// uploaded ones that have changed since their bytes were read.
     static func applyLibraryScan(_ db: Database, rows: [LibraryRow], anchor: Date?, now: Date) throws -> ScanResult {
@@ -115,6 +123,16 @@ enum BackupQueue {
                 let state: BackupStateRecord.State =
                     (anchor.map { row.created < $0 } ?? false) ? .outOfScope : .pending
                 try BackupStateRecord(localIdentifier: row.identifier, state: state, updatedAt: now).insert(db)
+                continue
+            }
+            // The scope can have been chosen again since the row was written, by signing out and in.
+            let isExcluded = anchor.map { row.created < $0 } ?? false
+            if isExcluded, [pending, deduped, failed].contains(existing.state) {
+                try setState(db, row.identifier, .outOfScope, now: now)
+                continue
+            }
+            if !isExcluded, existing.state == BackupStateRecord.State.outOfScope.rawValue {
+                try setState(db, row.identifier, .pending, now: now)
                 continue
             }
             guard existing.state == uploaded else { continue }

@@ -197,16 +197,17 @@ final class SettingsViewModel: ObservableObject {
         let workID = beginWork(status: "Signing out…", cancellable: false)
         session.revokeOnServer()
         session.signOut()
+        stopBackup()
         state = session.state
         syncProgress = nil
         lastSyncDate = nil
-        activeTask = Task { [weak self] in
-            guard let self else { return }
-            defer { self.finishWork(workID) }
+        // Holds the services rather than this model: closing Settings must not leave it half done.
+        activeTask = Task { [weak self, syncEngine, remoteLibrary, imageCache] in
             // Queued uploads carry the credential just signed out of, and would otherwise finish.
-            await self.syncEngine.cancelUploads()
-            try? await self.remoteLibrary.wipeCache()
-            self.imageCache.clearCache()
+            await syncEngine.stopForSignOut()
+            try? await remoteLibrary.wipeCache()
+            imageCache.clearCache()
+            self?.finishWork(workID)
         }
     }
 
@@ -214,20 +215,27 @@ final class SettingsViewModel: ObservableObject {
     func removeServerData() {
         guard !isWorking else { return }
         let workID = beginWork(status: "Removing server data…", cancellable: false)
-        activeTask = Task { [weak self] in
-            guard let self else { return }
-            defer { self.finishWork(workID) }
-            await self.syncEngine.cancelUploads()
-            self.session.revokeOnServer()
-            self.session.forgetServer()
-            self.state = self.session.state
-            try? await self.remoteLibrary.wipeCache()
-            self.imageCache.clearCache()
-            await self.timelineStore.refresh()
-            self.serverURL = nil
-            self.syncProgress = nil
-            self.lastSyncDate = nil
+        session.revokeOnServer()
+        session.forgetServer()
+        stopBackup()
+        state = session.state
+        serverURL = nil
+        syncProgress = nil
+        lastSyncDate = nil
+        activeTask = Task { [weak self, syncEngine, remoteLibrary, imageCache, timelineStore] in
+            await syncEngine.stopForSignOut()
+            try? await remoteLibrary.wipeCache()
+            imageCache.clearCache()
+            await timelineStore.refresh()
+            self?.finishWork(workID)
         }
+    }
+
+    private func stopBackup() {
+        syncEngine.disableForSignOut()
+        syncEnabled = false
+        syncScope = .all
+        outOfScopeCount = 0
     }
 
     /// Toggling on asks for a scope first, unless one was chosen previously (D17).

@@ -852,8 +852,9 @@ actor RemoteLibraryService {
         try db.execute(sql: """
             UPDATE backup_state
             SET state = ?, retry_count = 0, last_error = NULL, next_attempt_at = 0, modified_at = NULL
-            WHERE state IN (?, ?, ?)
+            WHERE state IN (?, ?, ?, ?)
             """, arguments: [BackupStateRecord.State.pending.rawValue,
+                             BackupStateRecord.State.deduped.rawValue,
                              BackupStateRecord.State.uploaded.rawValue,
                              BackupStateRecord.State.uploading.rawValue,
                              BackupStateRecord.State.failed.rawValue])

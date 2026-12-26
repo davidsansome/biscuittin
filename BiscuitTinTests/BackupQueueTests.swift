@@ -2,6 +2,60 @@ import XCTest
 import GRDB
 @testable import BiscuitTin
 
+final class BackupScopeRechoiceTests: XCTestCase {
+    /// After signing out and in, the queue still holds rows judged by the previous choice.
+    func testScanAppliesANewlyChosenScopeToExistingRows() throws {
+        let db = try DatabaseQueue()
+        try AppDatabase.migrator.migrate(db)
+        let old = Date(timeIntervalSince1970: 100), recent = Date(timeIntervalSince1970: 300)
+        let rows = [("Old", old), ("Recent", recent)].map {
+            BackupQueue.LibraryRow(identifier: $0.0, created: $0.1, modified: $0.1, kind: .image)
+        }
+        func states(anchor: Date?) throws -> [String: String] {
+            try db.write { db in
+                _ = try BackupQueue.applyLibraryScan(db, rows: rows, anchor: anchor, now: recent)
+                return try Row.fetchAll(db, sql: "SELECT local_identifier, state FROM backup_state")
+                    .reduce(into: [:]) { $0[$1["local_identifier"]] = $1["state"] }
+            }
+        }
+        XCTAssertEqual(try states(anchor: nil), ["Old": "pending", "Recent": "pending"])
+        XCTAssertEqual(try states(anchor: Date(timeIntervalSince1970: 200)), ["Old": "out_of_scope", "Recent": "pending"])
+        XCTAssertEqual(try states(anchor: nil), ["Old": "pending", "Recent": "pending"])
+    }
+}
+
+final class SignOutStopsBackupTests: XCTestCase {
+    @MainActor
+    func testSignOutTurnsBackupOffAndAsksAgainNextTime() async throws { try await check(remove: false) }
+
+    @MainActor
+    func testRemovingServerDataDoesToo() async throws { try await check(remove: true) }
+
+    @MainActor
+    private func check(remove: Bool) async throws {
+        let fixture = try RemoteFixture()
+        defer { fixture.tearDown() }
+        let settings = AppSettings(defaults: fixture.defaults)
+        settings.syncEnabled = true
+        settings.syncScope = .all
+        let store = await fixture.makeStore()
+        let model = SettingsViewModel(session: fixture.session, remoteLibrary: fixture.service, timelineStore: store,
+                                      imageCache: RemoteImageFetcher(session: fixture.session, cache: RemoteThumbnailCache()),
+                                      syncEngine: await fixture.makeEngine(), settings: settings,
+                                      backupStatus: BackupStatusStore(), photoActions: await fixture.makeActions(store),
+                                      localLibrary: LocalLibraryService())
+        XCTAssertTrue(model.syncEnabled)
+        if remove { model.removeServerData() } else { model.signOut() }
+        // At once, not when the cleanup behind it gets there.
+        XCTAssertFalse(settings.syncEnabled)
+        for _ in 0..<200 where model.isWorking { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertFalse(model.isWorking)
+        XCTAssertFalse(model.syncEnabled)
+        XCTAssertFalse(settings.syncEnabled)
+        XCTAssertFalse(settings.hasChosenSyncScope)
+    }
+}
+
 final class BackupQueueTests: XCTestCase {
 
     private var databaseURL: URL!

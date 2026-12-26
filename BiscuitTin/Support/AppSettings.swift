@@ -90,6 +90,12 @@ final class AppSettings: @unchecked Sendable {
         }
     }
 
+    /// Makes the next sign-in ask what to back up, as the first one did.
+    func forgetSyncScope() {
+        defaults.removeObject(forKey: Key.syncScope)
+        defaults.removeObject(forKey: Key.syncScopeAnchor)
+    }
+
     /// True once the user has been asked to choose a scope, so enabling sync again does not
     /// re-prompt unnecessarily.
     var hasChosenSyncScope: Bool {
