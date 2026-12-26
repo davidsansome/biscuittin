@@ -26,6 +26,8 @@ final class ViewerPagerController: UIViewController {
     // MARK: - State
 
     private var items: [AssetStub]
+    /// Ids that rotating a server-only photo has retired, and what each became.
+    private var replacedIDs: [AssetID: AssetID] = [:]
     private(set) var currentIndex: Int
     private var isChromeVisible = true
     private var isDeleting = false
@@ -534,9 +536,8 @@ final class ViewerPagerController: UIViewController {
 
             // A server-only failure still rotated the photo on this device, so the preview must
             // stand; reverting it showed the old orientation for an edit that had landed.
-            let targetIndex = self.items.firstIndex(where: { $0.id == stub.id })
             guard !outcome.succeeded.isEmpty || !outcome.partiallySucceeded.isEmpty else {
-                if let targetIndex {
+                if let targetIndex = self.itemIndex(of: stub.id) {
                     self.cell(at: targetIndex)?.revertPreviewRotation()
                 }
                 let message = Toast.message(for: outcome, verb: "rotated")
@@ -549,10 +550,36 @@ final class ViewerPagerController: UIViewController {
                 Toast.show(message, in: self.view)
             }
             // The real rendition has different dimensions; reload the page so it re-fits.
-            if let targetIndex {
+            await self.adoptReplacement(of: stub.id)
+            if let targetIndex = self.itemIndex(of: stub.id) {
                 self.reloadPageAfterEdit(at: targetIndex)
             }
         }
+    }
+
+    /// A server-only photo has a new id once rotated. Without taking it on, the page would load
+    /// the old picture and the next action would find nothing.
+    private func adoptReplacement(of id: AssetID) async {
+        guard id.localIdentifier == nil, let index = itemIndex(of: id) else { return }
+        let old = items[index].id
+        guard let current = await env.timelineStore.fullyResolvedAsset(for: old)?.stub else { return }
+        guard let index = items.firstIndex(where: { $0.id == old }) else {
+            // Another rotation got here first, and this one's result may be newer.
+            return await adoptReplacement(of: id)
+        }
+        guard current.id != old else { return }
+        // Every entry points at the newest id, and none at itself: turning a photo back can
+        // return it to an id it had before.
+        for (key, value) in replacedIDs where value == old { replacedIDs[key] = current.id }
+        replacedIDs[old] = current.id
+        replacedIDs[current.id] = nil
+        items[index] = current
+    }
+
+    /// Where a photo is now, including under an id it had before being rotated here.
+    private func itemIndex(of id: AssetID) -> Int? {
+        let current = replacedIDs[id] ?? id
+        return items.firstIndex { $0.id == current }
     }
 
     private func deleteCurrent() {
@@ -664,7 +691,7 @@ final class ViewerPagerController: UIViewController {
 
     /// Moves to the next asset after a delete, or leaves if that was the last one.
     private func advanceAfterDeleting(_ id: AssetID) {
-        guard let removed = items.firstIndex(where: { $0.id == id }) else { return }
+        guard let removed = itemIndex(of: id) else { return }
         items.remove(at: removed)
 
         guard let nextIndex = Self.indexAfterRemoving(removed,
@@ -873,7 +900,9 @@ final class ViewerPagerController: UIViewController {
     private func asset(for stub: AssetStub) async -> Asset? {
         switch library {
         case .own:
-            return await env.timelineStore.asset(for: stub.id)
+            if let asset = await env.timelineStore.asset(for: stub.id) { return asset }
+            // Just rotated, and not in the index yet.
+            return await env.timelineStore.fullyResolvedAsset(for: stub.id)
         case .partner:
             guard let immichID = stub.id.immichID else { return nil }
             return Asset(id: stub.id, facets: [.remote(immichID: immichID)], stub: stub)

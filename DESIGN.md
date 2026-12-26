@@ -1561,6 +1561,9 @@ From a full review of the app. Each was reproduced in a test or traced in the co
 - **A queued rotation could bring an old version back.** Left in the queue while a later rotation
   succeeded, it was then applied to the replaced asset. An edit now first takes in whatever is
   queued for the photo, including a replacement that was uploaded but never finished.
+- **A second rotation in the viewer failed with "no longer available".** Rotating a server-only
+  photo gives it a new id, but the viewer kept the old one. Old ids now resolve to the current
+  asset, and the viewer adopts the new one.
 
 ### Live Photos (2026-12-22)
 

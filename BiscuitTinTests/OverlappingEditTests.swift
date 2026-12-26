@@ -52,6 +52,35 @@ final class OverlappingEditTests: XCTestCase {
         XCTAssertEqual(try orientation(try XCTUnwrap(fixture.server.live.first)), before)
     }
 
+    /// The viewer holds the id the photo had when it was opened.
+    func testAnActionOnTheOldIDReachesTheReplacement() async throws {
+        try await seedPhoto()
+        // Left over from the copy Free Up Space deleted.
+        try await fixture.database.writer().write { db in
+            try db.execute(sql: "UPDATE facet_links SET local_identifier = 'Gone' WHERE immich_id = 'orig'")
+        }
+        let store = await fixture.makeStore()
+        await store.refresh()
+        let actions = await fixture.makeActions(store)
+        let id = AssetID.remote("orig")
+
+        for _ in 0..<2 {
+            let outcome = await actions.rotate(ids: [id], clockwise: true)
+            XCTAssertNil(outcome.firstError)
+        }
+        XCTAssertEqual(fixture.server.live.count, 1)
+        let plan = await actions.deletePlan(ids: [id])
+        XCTAssertEqual(plan.remoteOnly, [id])
+        // What the viewer holds once it has taken on the new id, before the timeline hears of it.
+        let current = await store.fullyResolvedAsset(for: id)?.id
+        XCTAssertNotEqual(current, id)
+        let adopted = await store.fullyResolvedAsset(for: try XCTUnwrap(current))
+        XCTAssertEqual(adopted?.id, current)
+        let outcome = await actions.delete(ids: [id])
+        XCTAssertNil(outcome.firstError)
+        XCTAssertEqual(fixture.server.live, [])
+    }
+
     func testRetryAloneAppliesTheQueuedRotationOnce() async throws {
         try await seedPhoto()
         let before = try orientation("orig")

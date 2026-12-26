@@ -55,6 +55,24 @@ extension RemoteLibraryService {
         try database.writer().read { db in try Self.currentID(for: immichID, in: db) }
     }
 
+    /// The retired ids among `immichIDs`, and what replaced each.
+    func replacements(for immichIDs: [String]) throws -> [String: String] {
+        guard !hasNoCache, !immichIDs.isEmpty else { return [:] }
+        return try database.writer().read { db in
+            var found = [String: String]()
+            for start in stride(from: 0, to: immichIDs.count, by: 500) {
+                let chunk = Array(immichIDs[start..<min(start + 500, immichIDs.count)])
+                for row in try Row.fetchAll(db, sql: """
+                    SELECT old_id, new_id FROM replaced_assets
+                    WHERE old_id IN (\(databaseQuestionMarks(count: chunk.count)))
+                    """, arguments: StatementArguments(chunk)) {
+                    found[row["old_id"]] = row["new_id"]
+                }
+            }
+            return found
+        }
+    }
+
     static func currentID(for immichID: String, in db: Database) throws -> String {
         try String.fetchOne(db, sql: "SELECT new_id FROM replaced_assets WHERE old_id = ?",
                             arguments: [immichID]) ?? immichID

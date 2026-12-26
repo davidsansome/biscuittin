@@ -59,7 +59,7 @@ actor ShareService {
     /// Best-effort, mirroring `ActionOutcome`'s partial-success shape used by rotate and delete:
     /// one unresolvable item in a multi-select share should not block the rest.
     func activityItems(for ids: [AssetID]) async -> (items: [Any], failures: [(id: AssetID, error: Error)]) {
-        let resolved = await timelineStore.assets(for: ids)
+        let resolved = await timelineStore.fullyResolvedAssets(for: ids)
         var assetsToShare = [Asset]()
         var missingFailures = [(id: AssetID, error: Error)]()
         assetsToShare.reserveCapacity(ids.count)

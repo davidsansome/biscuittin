@@ -569,7 +569,7 @@ actor RemoteLibraryService {
     }
 
     /// True when there cannot be anything cached, so reads can skip opening the database.
-    private var hasNoCache: Bool { !database.isOpen && !session.isConfigured }
+    var hasNoCache: Bool { !database.isOpen && !session.isConfigured }
 
     /// Every complete local↔server link, immich id → local identifier. Runs off the main thread
     /// by construction.

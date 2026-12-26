@@ -296,7 +296,7 @@ actor PhotoActionService {
 
     func deletePlan(ids: [AssetID]) async -> DeletePlan {
         var plan = DeletePlan()
-        let resolved = await timelineStore.assets(for: ids)
+        let resolved = await timelineStore.fullyResolvedAssets(for: ids)
         for id in ids {
             guard let stub = resolved[id]?.stub else { continue }
             switch (stub.hasLocal, stub.hasRemote) {
@@ -390,7 +390,8 @@ actor PhotoActionService {
             outcome.succeeded = attempted
             // PhotoKit's change notification also removes these, but applying directly keeps the
             // grid in step on the same runloop turn.
-            await timelineStore.applyChange(.remove(attempted))
+            // Under its current id too, if an edit has replaced it since the caller looked.
+            await timelineStore.applyChange(.remove(Array(Set(attempted + attempted.compactMap { resolved[$0]?.id }))))
             invalidateCaches(for: attempted)
         }
         return outcome

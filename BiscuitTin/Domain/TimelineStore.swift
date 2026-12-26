@@ -510,19 +510,47 @@ actor TimelineStore {
     /// Resolves the *other* facet for a linked asset, which requires a database lookup and so
     /// is kept off the hot path — callers ask only when they need to act on the server copy.
     func fullyResolvedAsset(for id: AssetID) async -> Asset? {
-        guard let asset = asset(for: id) else { return nil }
-        return await resolveRemoteFacet(for: asset)
+        await fullyResolvedAssets(for: [id])[id]
     }
 
     /// Batch version of `fullyResolvedAsset(for:)` using a single pass over the index.
+    ///
+    /// Editing a server-only photo gives it a new id, which a screen opened before the edit does
+    /// not know. Such an id resolves to the photo's current asset, whose own id then differs
+    /// from the one asked for.
     func fullyResolvedAssets(for ids: [AssetID]) async -> [AssetID: Asset] {
-        let base = assets(for: ids)
+        var base = assets(for: ids)
+        // Even an id still in the index can be out of date, for a moment after the edit.
+        for (id, asset) in await currentServerAssets(for: ids, missing: Set(ids).subtracting(base.keys)) {
+            base[id] = asset
+        }
         var resolved = [AssetID: Asset]()
         resolved.reserveCapacity(base.count)
         for (id, asset) in base {
             resolved[id] = await resolveRemoteFacet(for: asset)
         }
         return resolved
+    }
+
+    /// The current asset for each server-only id that an edit has retired, or nil if that has
+    /// gone too, and for each in `missing`: a replacement reaches the index a moment after the
+    /// edit that made it.
+    private func currentServerAssets(for ids: [AssetID], missing: Set<AssetID>) async -> [(AssetID, Asset?)] {
+        let serverIDs = ids.compactMap(\.immichID)
+        guard !serverIDs.isEmpty, let remoteLibrary,
+              let newIDs = try? await remoteLibrary.replacements(for: serverIDs) else { return [] }
+        var wanted = newIDs
+        let unknown = missing.compactMap(\.immichID).filter { newIDs[$0] == nil }
+        if !unknown.isEmpty {
+            // One linked to a photo on this device is shown as that photo, under its id. The link
+            // can outlive the photo, as after Free Up Space.
+            let links = (try? await remoteLibrary.links(immichIDs: Set(unknown))) ?? [:]
+            let here = assets(for: links.values.map(AssetID.local))
+            for id in unknown where links[id].map({ here[.local($0)] == nil }) ?? true { wanted[id] = id }
+        }
+        guard !wanted.isEmpty, let stubs = try? await remoteLibrary.remoteStubs(ids: Set(wanted.values)) else { return [] }
+        let current = Dictionary(stubs.map { ($0.id, makeAsset(from: $0)) }) { first, _ in first }
+        return wanted.map { (.remote($0.key), current[.remote($0.value)]) }
     }
 
     private func resolveRemoteFacet(for asset: Asset) async -> Asset {
