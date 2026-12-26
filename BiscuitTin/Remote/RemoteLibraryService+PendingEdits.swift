@@ -79,6 +79,11 @@ extension RemoteLibraryService {
             // A server-only photo may have been replaced by another edit since the caller looked.
             let isTurn = localIdentifier == nil && uploadedID == nil
             let immichID = isTurn ? try Self.currentID(for: immichID, in: db) : immichID
+            // Deleted while the edit was failing.
+            guard try !Self.isDeleted(db, immichID) else {
+                if let uploadedID, uploadedID != immichID { try Self.noteDeletedEdit(db, uploadedID) }
+                return
+            }
             try PendingEditRecord.upsert(db, localIdentifier: localIdentifier, immichID: immichID,
                                          editType: editType, mediaKind: mediaKind, payload: payload,
                                          uploadedID: uploadedID, uploadedChecksum: uploadedChecksum,

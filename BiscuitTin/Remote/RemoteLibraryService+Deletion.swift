@@ -37,6 +37,12 @@ extension RemoteLibraryService {
                                                 arguments: [identifier])
                 try db.execute(sql: "DELETE FROM backup_state WHERE local_identifier = ?", arguments: [identifier])
                 try MotionQueue.forget(db, identifier)
+                // An edit of it can have uploaded a copy and not finished putting it in place.
+                let edited = try String.fetchAll(db, sql: """
+                    SELECT uploaded_id FROM pending_edits WHERE local_identifier = ? AND uploaded_id IS NOT NULL
+                    """, arguments: [identifier])
+                try db.execute(sql: "DELETE FROM pending_edits WHERE local_identifier = ?", arguments: [identifier])
+                for copy in edited { try Self.noteDeletedEdit(db, copy) }
                 try db.execute(sql: "UPDATE facet_links SET local_identifier = NULL WHERE local_identifier = ?",
                                arguments: [identifier])
                 // Even with a copy known: a sync can report the new asset before the upload does.
@@ -101,6 +107,20 @@ extension RemoteLibraryService {
             ON CONFLICT(immich_id) DO UPDATE SET deleted_at = excluded.deleted_at, confirmed_at = NULL
             """, arguments: [id, Date().timeIntervalSince1970])
         try db.execute(sql: "UPDATE facet_links SET immich_id = NULL WHERE immich_id = ?", arguments: [id])
+        // An edit still queued for it would put an edited copy back. One of those may have been
+        // uploaded already.
+        let uploaded = try String.fetchAll(db, sql: """
+            SELECT uploaded_id FROM pending_edits WHERE immich_id = ? AND uploaded_id IS NOT NULL AND uploaded_id != immich_id
+            """, arguments: [id])
+        try db.execute(sql: "DELETE FROM pending_edits WHERE immich_id = ?", arguments: [id])
+        for copy in uploaded { try noteDeletedEdit(db, copy) }
+    }
+
+    /// Deletes the result of an edit whose photo was deleted. One already in the cache may be an
+    /// asset of its own, with the same bytes, so it is left for the user to judge.
+    static func noteDeletedEdit(_ db: Database, _ id: String) throws {
+        guard try !RemoteAssetRecord.exists(db, key: id) else { return }
+        try noteDeleted(db, id)
     }
 
     /// The asset is wanted again: a photo on this device has just been matched to it.

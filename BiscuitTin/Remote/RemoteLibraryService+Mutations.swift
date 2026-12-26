@@ -107,6 +107,13 @@ extension RemoteLibraryService {
         let record = try await remoteRecord(for: immichID, client: client)
         let filename = Self.safeFilename(for: record, immichID: immichID)
 
+        let current = try await client.assetInfo(id: immichID)
+        // Deleted, perhaps on another device. An edited copy would bring it back.
+        guard current.isTrashed != true else {
+            try await clearPendingEdit(queued)
+            return true
+        }
+
         let downloaded = FileManager.default.temporaryDirectory
             .appendingPathComponent("remote-rotate-\(UUID().uuidString)-\(filename)")
         try await client.downloadOriginal(id: immichID, to: downloaded)
@@ -117,7 +124,7 @@ extension RemoteLibraryService {
 
         // A Live Photo's video turns with its still.
         var motion = ReplacementMotion.serverCopy
-        if let motionID = try await client.assetInfo(id: immichID).livePhotoVideoId {
+        if let motionID = current.livePhotoVideoId {
             let video = try await downloadOriginal(immichID: motionID)
             defer { try? FileManager.default.removeItem(at: video.fileURL) }
             motion = .file(try await Self.rotate(video.fileURL, turns: turns, rotator: MotionRotator()),

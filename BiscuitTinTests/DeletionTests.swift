@@ -154,6 +154,21 @@ final class DeletionTests: XCTestCase {
         XCTAssertEqual(state?.state, "uploaded")
     }
 
+    func testAQueuedRotationGoesWithThePhoto() async throws {
+        try await fixture.seed("a", checksum: "aa")
+        fixture.server.add("half-done", .init(checksum: "bb"))
+        try await fixture.service.enqueuePendingRotation(localIdentifier: nil, immichID: "a", mediaKind: .image,
+                                                         clockwise: true, uploadedID: "half-done", uploadedChecksum: "bb")
+        try await fixture.service.deleteRemote(ids: ["a"])
+        try await fixture.service.enqueuePendingRotation(localIdentifier: nil, immichID: "a", mediaKind: .image, clockwise: true)
+        fixture.server.add("landed-late", .init(checksum: "cc"))
+        try await fixture.service.enqueuePendingRotation(localIdentifier: nil, immichID: "a", mediaKind: .image,
+                                                         clockwise: true, uploadedID: "landed-late", uploadedChecksum: "cc")
+        await fixture.service.retryPendingEdits()
+        XCTAssertEqual(fixture.server.live, [])
+        XCTAssertEqual(fixture.server.uploadsStarted, 0)
+    }
+
     /// Waiting cannot fix a refusal, so the photo must stay where the user can see it.
     func testRefusedDeleteIsReportedAndNotHidden() async throws {
         try await fixture.seed("a", checksum: "aa")

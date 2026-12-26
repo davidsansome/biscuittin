@@ -1580,6 +1580,8 @@ From a full review of the app. Each was reproduced in a test or traced in the co
 - **A photo deleted while uploading came back.** The upload carried on and was then linked as a
   backup. Deleting now cancels it, and if it lands anyway `deleted_uploads` has the server's new
   copy deleted. A photo recovered from Recently Deleted is backed up again.
+- **A queued edit brought a deleted photo back.** Deleting a photo now drops its queued edits,
+  and deletes a replacement one of them had already uploaded.
 
 ### Live Photos (2026-12-22)
 
