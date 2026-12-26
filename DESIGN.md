@@ -1543,6 +1543,9 @@ From a full review of the app. Each was reproduced in a test or traced in the co
 - **Sign Out left backup on**, against §13, so signing in to another account started sending it
   this device's library. Sign Out and Remove Server Data now turn backup off, and the next sign-in
   asks what to back up. The library scan re-applies that choice to photos already in the queue.
+- **An upload that finished after switching accounts counted as a backup on the new one**, which
+  never received the photo. Uploads now carry the sign-in they were queued under, and an outcome
+  from an earlier one only returns the photo to the queue.
 
 ### Live Photos (2026-12-22)
 

@@ -27,6 +27,8 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
         /// Set for the video half of a Live Photo. Optional because tickets written by earlier
         /// versions lack it.
         var isMotion: Bool? = nil
+        /// The sign-in whose credential the request carries. Optional for the same reason.
+        var signInID: String? = nil
 
         /// A Live Photo's two halves share a local identifier but are separate uploads.
         var key: String { (isMotion == true ? "motion:" : "") + localIdentifier }

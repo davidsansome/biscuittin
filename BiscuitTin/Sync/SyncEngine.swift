@@ -63,6 +63,8 @@ actor SyncEngine {
     private let onServerUnreachable: (@Sendable (URL?, ContinuousClock.Instant) -> Void)?
 
     private var isRunning = false
+    /// The sign-in the current run began under, and so whose server its client is for.
+    private var runSignInID: String?
     /// The run in progress. Only one runs at a time.
     private var currentRun: Task<Void, Never>?
     /// A kick arrived during a run, which goes round again rather than dropping it.
@@ -300,6 +302,7 @@ actor SyncEngine {
             return
         }
         isRunning = true
+        runSignInID = session.signInID
         await status.setError(nil)
         await releaseOrphanedUploads()
 
@@ -587,7 +590,7 @@ actor SyncEngine {
     /// Every wait in a run can outlast the sign-in it began under, or the user's wish for backup.
     private func checkStillWanted() throws {
         try Task.checkCancellation()
-        guard isEnabled else { throw CancellationError() }
+        guard isEnabled, runSignInID == nil || session.signInID == runSignInID else { throw CancellationError() }
     }
 
     /// Step 4: hand what is left to the upload daemon, within the queue's bounds. Returns how
@@ -659,7 +662,7 @@ actor SyncEngine {
             let writer = try database.writer()
             guard let stillID = try await remoteLibrary.immichID(forLocalIdentifier: identifier) else { return nil }
             if let motionID = try await writer.read({ db in try MotionQueue.entry(db, identifier)?.motionID }) {
-                try await linkMotion(motionID, stillID: stillID, identifier: identifier, client: client)
+                try await linkMotion(motionID, stillID: stillID, identifier: identifier, client: client, signInID: runSignInID)
                 return nil
             }
 
@@ -687,6 +690,8 @@ actor SyncEngine {
             await updateMotion { db in
                 try MotionQueue.markUnavailable(db, identifier, error: "This Live Photo has no video.", now: Date())
             }
+        } catch let error as CancellationError {
+            throw error
         } catch {
             try checkStillWanted()
             if await settleMotionFailure(identifier, error: error) != .item { throw error }
@@ -694,9 +699,13 @@ actor SyncEngine {
         return nil
     }
 
-    private func updateMotion(_ change: @escaping @Sendable (Database) throws -> Void) async {
+    /// Does nothing if `signInID` is given and is no longer the current one.
+    private func updateMotion(of signInID: String? = nil, _ change: @escaping @Sendable (Database) throws -> Void) async {
         do {
-            try await database.writer().write { db in try change(db) }
+            try await database.writer().write { [session] db in
+                guard signInID == nil || signInID == session.signInID else { return }
+                try change(db)
+            }
         } catch {
             Log.sync.error("Couldn't update a Live Photo's backup state: \(error.localizedDescription, privacy: .public)")
         }
@@ -705,16 +714,16 @@ actor SyncEngine {
     /// Pairs a video on the server with its still. The video's id is stored first, so an
     /// interruption here costs another link request rather than another upload.
     private func linkMotion(_ motionID: String, stillID: String, identifier: String,
-                            client: ImmichClient) async throws {
-        await updateMotion { db in try MotionQueue.markOwed(db, identifier, motionID: motionID, now: Date()) }
+                            client: ImmichClient, signInID: String?) async throws {
+        await updateMotion(of: signInID) { db in try MotionQueue.markOwed(db, identifier, motionID: motionID, now: Date()) }
         do {
             try await remoteLibrary.linkMotion(motionID, stillID: stillID, client: client)
         } catch where RetryPolicy.kind(of: error) == .item {
             // The server may no longer have that video; start over from the file.
-            await updateMotion { db in try MotionQueue.markOwed(db, identifier, motionID: nil, now: Date()) }
+            await updateMotion(of: signInID) { db in try MotionQueue.markOwed(db, identifier, motionID: nil, now: Date()) }
             throw error
         }
-        await updateMotion { db in try MotionQueue.markDone(db, identifier, motionID: motionID, now: Date()) }
+        await updateMotion(of: signInID) { db in try MotionQueue.markDone(db, identifier, motionID: motionID, now: Date()) }
     }
 
     /// The video's half of `settleFailure`.
@@ -750,14 +759,15 @@ actor SyncEngine {
             else { return }
             let motionID = response.id
             guard let stillID = try await remoteLibrary.immichID(forLocalIdentifier: identifier) else {
-                await updateMotion { db in try MotionQueue.markOwed(db, identifier, motionID: motionID, now: Date()) }
+                await updateMotion(of: ticket.signInID) { db in try MotionQueue.markOwed(db, identifier, motionID: motionID, now: Date()) }
                 return
             }
             let client = try makeClient()
             if Self.needsTrashCheck(response) {
                 try await remoteLibrary.ensureLive(immichID: motionID, client: client)
             }
-            try await linkMotion(motionID, stillID: stillID, identifier: identifier, client: client)
+            guard isFromCurrentSignIn(ticket) else { return await release(ticket) }
+            try await linkMotion(motionID, stillID: stillID, identifier: identifier, client: client, signInID: ticket.signInID)
             await queueReconcileIfEdited(identifier: identifier, immichID: stillID,
                                          since: ticket.modifiedBeforeExport)
             serverPause.reset()
@@ -765,6 +775,7 @@ actor SyncEngine {
             Log.sync.info("Uploaded \(ticket.filename, privacy: .public) (\(ticket.byteCount) bytes)")
         } catch {
             Log.sync.error("Couldn't link \(ticket.filename, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            guard isFromCurrentSignIn(ticket) else { return await release(ticket) }
             await settleMotionFailure(identifier, error: error)
         }
     }
@@ -780,6 +791,8 @@ actor SyncEngine {
             defer { try? FileManager.default.removeItem(at: export.fileURL) }
             return try await enqueue(export, identifier: identifier, deviceAssetID: identifier,
                                      isMotion: false, modifiedBeforeExport: modifiedBeforeExport, client: client)
+        } catch let error as CancellationError {
+            throw error   // left `uploading`, which the next run returns to the queue
         } catch {
             // PhotoKit reports a cancelled export as a failure of the photo.
             try checkStillWanted()
@@ -795,6 +808,7 @@ actor SyncEngine {
     /// Writes an exported file's multipart body and hands it to the upload daemon.
     private func enqueue(_ export: LocalAssetExporter.Export, identifier: String, deviceAssetID: String,
                          isMotion: Bool, modifiedBeforeExport: Date?, client: ImmichClient) async throws -> Int64 {
+        let signInID = runSignInID
         let (unrestricted, bodyURL) = try await client.makeUploadRequest(
             fileURL: export.fileURL,
             deviceAssetId: deviceAssetID,
@@ -816,12 +830,16 @@ actor SyncEngine {
                                                byteCount: export.byteCount,
                                                bodyFilename: bodyURL.lastPathComponent,
                                                modifiedBeforeExport: modifiedBeforeExport,
-                                               isMotion: isMotion ? true : nil)
+                                               isMotion: isMotion ? true : nil,
+                                               signInID: signInID)
         let uploadServerURL = session.baseURL
         let uploadStartedAt = ContinuousClock.now
         do {
             // Signed out while exporting: the request carries the old credential.
             try checkStillWanted()
+            // Signed in again since the run began: the request may pair one sign-in's credential
+            // with another's server.
+            guard signInID != nil, session.signInID == signInID else { throw CancellationError() }
             try uploader.enqueue(request, bodyURL: bodyURL, ticket: ticket)
         } catch {
             try? FileManager.default.removeItem(at: bodyURL)
@@ -839,6 +857,12 @@ actor SyncEngine {
         let ticket = outcome.ticket
         let identifier = ticket.localIdentifier
 
+        guard isFromCurrentSignIn(ticket) else {
+            // The current sign-in may be uploading the same photo by now.
+            if enqueuedUploads[ticket.key] == nil { await release(ticket) }
+            await finishRecording(refill: true)
+            return
+        }
         let enqueued = enqueuedUploads.removeValue(forKey: ticket.key)
         var refill = true
         switch outcome.result {
@@ -855,15 +879,21 @@ actor SyncEngine {
                         try await remoteLibrary.ensureLive(immichID: response.id, client: try makeClient())
                     } catch {
                         Log.sync.info("Couldn't check \(ticket.filename, privacy: .public)'s server copy: \(error.localizedDescription, privacy: .public)")
-                        try? await mark(identifier, state: .pending, error: nil)
+                        await release(ticket)
                         await finishRecording(refill: false)
                         return
                     }
                 }
-                try await mark(identifier, state: .uploaded, error: nil, checksum: ticket.checksumHex,
-                               modifiedAt: ticket.modifiedBeforeExport)
+                guard isFromCurrentSignIn(ticket) else {
+                    await release(ticket)
+                    await finishRecording(refill: true)
+                    return
+                }
                 let writer = try database.writer()
-                try await writer.write { db in
+                let isRecorded = try await writer.write { [session] db -> Bool in
+                    // Signing out wipes the cache, perhaps since the check above.
+                    guard ticket.signInID == nil || ticket.signInID == session.signInID else { return false }
+                    try Self.markUploaded(db, ticket)
                     try db.execute(sql: """
                         INSERT INTO facet_links (checksum_hex, local_identifier, immich_id)
                         VALUES (?, ?, ?)
@@ -871,6 +901,12 @@ actor SyncEngine {
                             local_identifier = excluded.local_identifier,
                             immich_id = excluded.immich_id
                         """, arguments: [ticket.checksumHex, identifier, response.id])
+                    return true
+                }
+                guard isRecorded else {
+                    await release(ticket)
+                    await finishRecording(refill: true)
+                    return
                 }
                 noteLinksChanged()
                 await queueReconcileIfEdited(identifier: identifier, immichID: response.id,
@@ -903,6 +939,29 @@ actor SyncEngine {
         }
 
         await finishRecording(refill: refill)
+    }
+
+    /// An upload can end after the user has signed out, or in to another account, which its
+    /// outcome says nothing about: neither that the photo is backed up nor that it was refused.
+    private func isFromCurrentSignIn(_ ticket: BackgroundUploader.Ticket) -> Bool {
+        ticket.signInID == nil || ticket.signInID == session.signInID
+    }
+
+    /// Returns the photo to the queue, unless something has moved it on since. If the account is
+    /// the same after all, the server's duplicate check settles it without a second transfer.
+    private func release(_ ticket: BackgroundUploader.Ticket) async {
+        let identifier = ticket.localIdentifier
+        let isMotion = ticket.isMotion == true
+        do {
+            try await database.writer().write { db in
+                try db.execute(sql: isMotion
+                    ? "UPDATE live_photo_motion SET state = 'owed' WHERE local_identifier = ? AND state = 'uploading'"
+                    : "UPDATE backup_state SET state = 'pending' WHERE local_identifier = ? AND state = 'uploading'",
+                               arguments: [identifier])
+            }
+        } catch {
+            Log.sync.error("Couldn't requeue an upload: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     /// The common end of `record`, however the upload ended.
@@ -1031,6 +1090,17 @@ actor SyncEngine {
             VALUES (?, ?, NULL)
             ON CONFLICT(checksum_hex) DO UPDATE SET local_identifier = excluded.local_identifier
             """, arguments: [checksumHex, localIdentifier])
+    }
+
+    private static func markUploaded(_ db: Database, _ ticket: BackgroundUploader.Ticket) throws {
+        // Without a date the row keeps the one it has.
+        try db.execute(sql: """
+            UPDATE backup_state
+            SET state = 'uploaded', checksum_hex = ?, modified_at = COALESCE(?, modified_at),
+                last_error = NULL, next_attempt_at = 0, retry_count = 0, updated_at = ?
+            WHERE local_identifier = ?
+            """, arguments: [ticket.checksumHex, ticket.modifiedBeforeExport?.timeIntervalSince1970,
+                             Date().timeIntervalSince1970, ticket.localIdentifier])
     }
 
     private func mark(_ identifier: String,

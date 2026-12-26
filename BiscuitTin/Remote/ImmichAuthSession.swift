@@ -25,6 +25,7 @@ final class ImmichAuthSession: @unchecked Sendable {
         /// Absent for a session token, which is what every install before API keys stored.
         static let credentialKind = "immich.credentialKind"
         static let apiKeyKind = "apiKey"
+        static let signInID = "immich.signInId"
     }
 
     private let defaults: UserDefaults
@@ -103,6 +104,19 @@ final class ImmichAuthSession: @unchecked Sendable {
             let generated = UUID().uuidString
             defaults.set(generated, forKey: Key.deviceID)
             return generated
+        }
+    }
+
+    /// Changes with every sign-in, and nil while signed out. Names one without giving away its
+    /// credential.
+    var signInID: String? {
+        lock.withLock {
+            guard defaults.string(forKey: Key.baseURL) != nil, currentCredentialLocked() != nil else { return nil }
+            if let id = defaults.string(forKey: Key.signInID) { return id }
+            // Signed in by a version that did not record one.
+            let id = UUID().uuidString
+            defaults.set(id, forKey: Key.signInID)
+            return id
         }
     }
 
@@ -205,6 +219,7 @@ final class ImmichAuthSession: @unchecked Sendable {
             }
             defaults.set(server.baseURL.absoluteString, forKey: Key.baseURL)
             defaults.set(email, forKey: Key.email)
+            defaults.set(UUID().uuidString, forKey: Key.signInID)
             defaults.set(server.version.description, forKey: Key.serverVersion)
             cachedState = newState
             return _onStateChange
@@ -271,6 +286,7 @@ final class ImmichAuthSession: @unchecked Sendable {
         Keychain.remove(Key.token)
         defaults.removeObject(forKey: Key.credentialKind)
         defaults.removeObject(forKey: Key.email)
+        defaults.removeObject(forKey: Key.signInID)
         defaults.removeObject(forKey: Key.serverVersion)
         if removeBaseURL {
             defaults.removeObject(forKey: Key.baseURL)
