@@ -139,7 +139,8 @@ struct PendingEditRecord: Codable, FetchableRecord, PersistableRecord, Equatable
             } else {
                 row.payload = payload
             }
-            row.immichID = immichID
+            // An unfinished replacement is of the asset it was recorded with.
+            if row.uploadedID == nil || uploadedID != nil { row.immichID = immichID }
             row.mediaKindRaw = Int(mediaKind.rawValue)
             row.retryCount = 0
             row.lastError = nil

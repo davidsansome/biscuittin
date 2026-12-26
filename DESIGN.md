@@ -1553,6 +1553,8 @@ From a full review of the app. Each was reproduced in a test or traced in the co
   uploads and video playback are not covered: iOS follows their redirects without asking the app.
 - **The stored token could move to another device in a backup.** Its Keychain item is now
   this-device-only, including one stored by an earlier version. A restored phone signs in again.
+- **Editing a photo again during its first push left two copies on the server.** Both pushes
+  replaced the same old asset. Pushes of one photo now take turns (`KeyedLock`).
 
 ### Live Photos (2026-12-22)
 

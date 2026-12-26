@@ -241,11 +241,12 @@ actor PhotoActionService {
                 let incomplete = error as? ReplacementIncomplete
                 try? await remoteLibrary.enqueuePendingRotation(
                     localIdentifier: rotatedLocally ? asset.localIdentifier : nil,
-                    immichID: immichID,
+                    immichID: incomplete?.oldID ?? immichID,
                     mediaKind: asset.stub.kind,
                     clockwise: clockwise,
-                    uploadedID: incomplete?.newID,
-                    uploadedChecksum: incomplete?.newChecksumHex)
+                    // A push records this itself.
+                    uploadedID: rotatedLocally ? nil : incomplete?.newID,
+                    uploadedChecksum: rotatedLocally ? nil : incomplete?.newChecksumHex)
                 let underlying = incomplete?.underlying ?? error
                 if rotatedLocally {
                     throw PartialRotationError.serverCopyNotRotated(underlying: underlying)
@@ -283,11 +284,12 @@ actor PhotoActionService {
             try await remoteLibrary.pushLocalRendition(localIdentifier: localIdentifier)
         } catch {
             let incomplete = error as? ReplacementIncomplete
-            try? await remoteLibrary.enqueueLocalReconcile(localIdentifier: localIdentifier,
-                                                           immichID: immichID,
-                                                           mediaKind: asset.stub.kind,
-                                                           uploadedID: incomplete?.newID,
-                                                           uploadedChecksum: incomplete?.newChecksumHex)
+            // An upload that landed has been recorded already.
+            if incomplete == nil {
+                try? await remoteLibrary.enqueueLocalReconcile(localIdentifier: localIdentifier,
+                                                               immichID: immichID,
+                                                               mediaKind: asset.stub.kind)
+            }
             throw incomplete?.underlying ?? error
         }
     }

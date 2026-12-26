@@ -36,6 +36,10 @@ struct SyncProgress: Sendable, Equatable {
 /// The replacement is stored on the server but the old asset has not been retired. A retry
 /// must finish this replacement, not upload another.
 struct ReplacementIncomplete: Error {
+    /// The asset left to retire. Not always the one the caller named, which an earlier edit may
+    /// have replaced already.
+    let oldID: String
+    let mediaKind: MediaKind
     let newID: String
     let newChecksumHex: String
     let underlying: Error
@@ -94,6 +98,8 @@ actor RemoteLibraryService {
     /// Local photos whose current rendition is being pushed, with how many pushes are running.
     /// Such an edit is in no table until its push fails.
     var activePushes: [String: Int] = [:]
+    /// Held while a photo's server copy is being replaced, keyed by its local identifier.
+    let photoLock = KeyedLock()
     private var activeSyncTask: Task<Void, Error>?
     /// Incremented on every cache wipe or account switch so an in-flight sync from a previous
     /// session can never commit into or mark `last_synced_at` for a newer session.

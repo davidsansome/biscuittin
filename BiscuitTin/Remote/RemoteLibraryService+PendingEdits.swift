@@ -88,12 +88,15 @@ extension RemoteLibraryService {
             do {
                 try Task.checkCancellation()
                 try await reconcile(edit)
-                try await clearPendingEdit(id: edit.id)
+                try await clearPendingEdit(edit)
             } catch {
                 var underlying = error
                 if let incomplete = error as? ReplacementIncomplete {
-                    try? await recordUploadedReplacement(id: edit.id, newID: incomplete.newID,
-                                                         checksumHex: incomplete.newChecksumHex)
+                    // A push has recorded its own already.
+                    if edit.localIdentifier == nil {
+                        try? await recordUploadedReplacement(id: edit.id, newID: incomplete.newID,
+                                                             checksumHex: incomplete.newChecksumHex)
+                    }
                     underlying = incomplete.underlying
                 }
                 switch RetryPolicy.kind(of: underlying) {
@@ -115,27 +118,10 @@ extension RemoteLibraryService {
     }
 
     private func reconcileRotation(_ edit: PendingEditRecord) async throws {
-        if let newID = edit.uploadedID, let checksum = edit.uploadedChecksum {
-            let client = try makeClient()
-            var record = try await remoteRecord(for: edit.immichID, client: client)
-            let old = try await client.assetInfo(id: edit.immichID)
-            record.livePhotoVideoID = old.livePhotoVideoId
-            let capture = ReplacementPlan.captureTime(fileCreatedAt: old.fileCreatedAt,
-                                                      localDateTime: old.localDateTime,
-                                                      fallback: Date(timeIntervalSince1970: record.captureAt))
-            // No local identifier: these bytes may no longer be the local photo's, so
-            // backup_state is left for the push below to settle.
-            try await finishReplacement(oldID: edit.immichID, newID: newID, newChecksumHex: checksum,
-                                        isDuplicate: true, capture: capture, record: record,
-                                        localIdentifier: nil, localModifiedAt: nil,
-                                        width: nil, height: nil,
-                                        livePhotoVideoID: try await client.assetInfo(id: newID).livePhotoVideoId)
-            try await clearUploadedReplacement(id: edit.id)
-            guard edit.localIdentifier != nil else { return }   // the remote-only rotation is complete
-        }
-
         if let localIdentifier = edit.localIdentifier {
             try await pushLocalRendition(localIdentifier: localIdentifier)
+        } else if edit.uploadedID != nil {
+            try await finishUploadedReplacement(of: edit)
         } else {
             guard let payloadString = edit.payload, let payload = RotationPayload(jsonString: payloadString) else {
                 throw RotationError.assetUnavailable
@@ -146,6 +132,32 @@ extension RemoteLibraryService {
             }
             try await rotateRemote(immichID: edit.immichID, quarterTurns: payload.quarterTurns, rotator: rotator)
         }
+    }
+
+    private func queuedEdit(localIdentifier: String) async throws -> PendingEditRecord? {
+        try await database.writer().read { db in
+            try PendingEditRecord.filter(sql: "local_identifier = ?", arguments: [localIdentifier]).fetchOne(db)
+        }
+    }
+
+    /// Finishes a replacement that reached the server before its edit failed.
+    func finishUploadedReplacement(of edit: PendingEditRecord) async throws {
+        guard let newID = edit.uploadedID, let checksum = edit.uploadedChecksum else { return }
+        let client = try makeClient()
+        var record = try await remoteRecord(for: edit.immichID, client: client)
+        let old = try await client.assetInfo(id: edit.immichID)
+        record.livePhotoVideoID = old.livePhotoVideoId
+        let capture = ReplacementPlan.captureTime(fileCreatedAt: old.fileCreatedAt,
+                                                  localDateTime: old.localDateTime,
+                                                  fallback: Date(timeIntervalSince1970: record.captureAt))
+        // No local identifier: these bytes may no longer be the local photo's, so
+        // backup_state is left for a push to settle.
+        try await finishReplacement(oldID: edit.immichID, newID: newID, newChecksumHex: checksum,
+                                    isDuplicate: true, capture: capture, record: record,
+                                    localIdentifier: nil, localModifiedAt: nil,
+                                    width: nil, height: nil,
+                                    livePhotoVideoID: try await client.assetInfo(id: newID).livePhotoVideoId)
+        try await clearUploadedReplacement(id: edit.id)
     }
 
     /// State-based reconciliation: replaces the server copy with whatever PhotoKit currently
@@ -162,6 +174,27 @@ extension RemoteLibraryService {
             let left = (activePushes[localIdentifier] ?? 1) - 1
             activePushes[localIdentifier] = left > 0 ? left : nil
         }
+        // Two pushes at once would each replace the same server copy, leaving two behind. The
+        // second runs after the first and finds the new copy, and often nothing left to send.
+        try await photoLock.withLock(localIdentifier) {
+            let queued = try await self.queuedEdit(localIdentifier: localIdentifier)
+            do {
+                // First, or the push would retire the old asset and leave this one beside its own.
+                if let queued { try await self.finishUploadedReplacement(of: queued) }
+                try await self.pushLocalRenditionLocked(localIdentifier: localIdentifier)
+            } catch let error as ReplacementIncomplete {
+                // Recorded before the next push may start, which has to finish it.
+                try await self.enqueueLocalReconcile(localIdentifier: localIdentifier, immichID: error.oldID,
+                                                     mediaKind: error.mediaKind, uploadedID: error.newID,
+                                                     uploadedChecksum: error.newChecksumHex)
+                throw error
+            }
+            try await self.clearPendingEdit(queued)
+        }
+    }
+
+    private func pushLocalRenditionLocked(localIdentifier: String) async throws {
+        try Task.checkCancellation()
         // Fetched fresh: the resolver's cached object can predate the edit.
         resolver.invalidate([localIdentifier])
         guard let phAsset = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil).firstObject else {
@@ -211,11 +244,12 @@ extension RemoteLibraryService {
                                     width: phAsset.pixelWidth, height: phAsset.pixelHeight, motion: motion)
     }
 
-    private func clearPendingEdit(id: Int64?) async throws {
-        guard let id else { return }
-        let writer = try database.writer()
-        try await writer.write { db in
-            try db.execute(sql: "DELETE FROM pending_edits WHERE id = ?", arguments: [id])
+    /// Leaves the row if the edit has been queued again since `edit` was read.
+    func clearPendingEdit(_ edit: PendingEditRecord?) async throws {
+        guard let edit else { return }
+        try await database.writer().write { db in
+            try db.execute(sql: "DELETE FROM pending_edits WHERE id = ? AND updated_at = ?",
+                           arguments: [edit.id, edit.updatedAt])
         }
     }
 

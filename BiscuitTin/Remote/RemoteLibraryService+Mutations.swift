@@ -147,7 +147,7 @@ extension RemoteLibraryService {
                                         swapDimensions: swapDimensions, livePhotoVideoID: motionID)
         } catch {
             // Cancellation included: the upload did happen.
-            throw ReplacementIncomplete(newID: upload.id, newChecksumHex: upload.checksumHex,
+            throw ReplacementIncomplete(oldID: oldID, mediaKind: record.mediaKind, newID: upload.id, newChecksumHex: upload.checksumHex,
                                         underlying: error)
         }
     }
