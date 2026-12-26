@@ -116,6 +116,20 @@ extension RemoteLibraryService {
         for copy in uploaded { try noteDeletedEdit(db, copy) }
     }
 
+    /// Whether `oldID` was deleted while its edit was on the way. If so, the edited copy goes too.
+    /// `isNew` says whether the edit made `newID`, rather than finding it on the server, if known.
+    static func noteDeletedEdit(_ db: Database, oldID: String, newID: String, isNew: Bool?) throws -> Bool {
+        guard try isDeleted(db, oldID) else { return false }
+        if newID != oldID {
+            switch isNew {
+            case true?: try noteDeleted(db, newID)
+            case false?: break   // an asset of its own
+            case nil: try noteDeletedEdit(db, newID)
+            }
+        }
+        return true
+    }
+
     /// Deletes the result of an edit whose photo was deleted. One already in the cache may be an
     /// asset of its own, with the same bytes, so it is left for the user to judge.
     static func noteDeletedEdit(_ db: Database, _ id: String) throws {

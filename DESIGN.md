@@ -1582,6 +1582,8 @@ From a full review of the app. Each was reproduced in a test or traced in the co
   copy deleted. A photo recovered from Recently Deleted is backed up again.
 - **A queued edit brought a deleted photo back.** Deleting a photo now drops its queued edits,
   and deletes a replacement one of them had already uploaded.
+- **Deleting a photo while its edit was being sent brought the edited copy back.** The edit now
+  notices, once its upload is done, that the photo is gone, and deletes the new copy as well.
 
 ### Live Photos (2026-12-22)
 

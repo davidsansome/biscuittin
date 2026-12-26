@@ -90,6 +90,7 @@ extension RemoteLibraryService {
     /// Returns false when the photo's current asset has changed and there may be more to do.
     private func rotateRemoteLocked(immichID: String, quarterTurns: Int, rotator: any AssetRotator) async throws -> Bool {
         try Task.checkCancellation()
+        if try await database.writer().read({ db in try Self.isDeleted(db, immichID) }) { return true }
         // Turns queued by an earlier failure go first, or together with this one. Left in the
         // queue they would later be applied to the asset this replaces, bringing it back.
         let queued = try await queuedEdit(immichID: immichID)
@@ -220,11 +221,11 @@ extension RemoteLibraryService {
                                                         livePhotoVideoID: motionID)
         do {
             // A duplicate is an asset that existed already, so the upload's own fields were ignored.
-            if upload.isDuplicate, let motionID {
+            if upload.isDuplicate, let motionID, try await !database.writer().read({ db in try Self.isDeleted(db, oldID) }) {
                 try await client.linkLivePhoto(stillID: upload.id, motionID: motionID)
             }
             try await finishReplacement(oldID: oldID, newID: upload.id,
-                                        newChecksumHex: upload.checksumHex, settling: edit,
+                                        newChecksumHex: upload.checksumHex, settling: edit, isNew: !upload.isDuplicate,
                                         isDuplicate: upload.isDuplicate, capture: capture,
                                         record: record, localIdentifier: localIdentifier,
                                         localModifiedAt: localModifiedAt, width: width, height: height,
@@ -241,11 +242,19 @@ extension RemoteLibraryService {
     ///
     /// `edit` is the queued edit this completes, if any.
     func finishReplacement(oldID: String, newID: String, newChecksumHex: String,
-                           settling edit: PendingEditRecord? = nil,
+                           settling edit: PendingEditRecord? = nil, isNew: Bool? = nil,
                            isDuplicate: Bool, capture: (instant: Date, offsetSeconds: Int),
                            record: RemoteAssetRecord, localIdentifier: String?,
                            localModifiedAt: Date?, width: Int?, height: Int?,
                            swapDimensions: Bool = true, livePhotoVideoID: String?) async throws {
+        // Checked again when the result is recorded; here it saves bringing `newID` out of the trash.
+        let wasDeleted = try await database.writer().write { db in
+            try Self.noteDeletedEdit(db, oldID: oldID, newID: newID, isNew: isNew)
+        }
+        if wasDeleted {
+            try? await sendDeletions()
+            return
+        }
         // `newID == oldID`: the server already holds these bytes as this very asset.
         if newID != oldID {
             let client = try makeClient()
@@ -261,7 +270,7 @@ extension RemoteLibraryService {
             // Only trash the original once the replacement is safely stored.
             try await trashOnServer([oldID], client: client)
         }
-        try await repointAfterReplacement(oldID: oldID, newID: newID, newChecksumHex: newChecksumHex, settling: edit,
+        try await repointAfterReplacement(oldID: oldID, newID: newID, newChecksumHex: newChecksumHex, settling: edit, isNew: isNew,
                                           record: record, localIdentifier: localIdentifier,
                                           localModifiedAt: localModifiedAt, width: width, height: height,
                                           swapDimensions: swapDimensions, livePhotoVideoID: livePhotoVideoID)
@@ -372,12 +381,13 @@ extension RemoteLibraryService {
     /// dimensions when known; omitting them swaps the old ones for a 90° replacement (when
     /// `newID != oldID` and `swapDimensions` is true).
     private func repointAfterReplacement(oldID: String, newID: String, newChecksumHex: String,
-                                         settling edit: PendingEditRecord?,
+                                         settling edit: PendingEditRecord?, isNew: Bool?,
                                          record: RemoteAssetRecord, localIdentifier: String?,
                                          localModifiedAt: Date?, width: Int?, height: Int?,
                                          swapDimensions: Bool, livePhotoVideoID: String?) async throws {
         let writer = try database.writer()
-        try await writer.write { db in
+        let wasDeleted = try await writer.write { db -> Bool in
+            if try Self.noteDeletedEdit(db, oldID: oldID, newID: newID, isNew: isNew) { return true }
             let linkedLocal = try localIdentifier ?? String.fetchOne(db, sql: """
                 SELECT local_identifier FROM facet_links
                 WHERE immich_id = ? AND local_identifier IS NOT NULL LIMIT 1
@@ -438,6 +448,12 @@ extension RemoteLibraryService {
                     try MotionQueue.markDone(db, localIdentifier, motionID: livePhotoVideoID, now: Date())
                 }
             }
+            return false
+        }
+        if wasDeleted {
+            // Queued already, so a failure here only delays it.
+            try? await sendDeletions()
+            return
         }
         // Every rotation and pending-edit retry ends here.
         changesContinuation.yield(.assets([oldID, newID]))

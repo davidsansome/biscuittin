@@ -169,6 +169,24 @@ final class DeletionTests: XCTestCase {
         XCTAssertEqual(fixture.server.uploadsStarted, 0)
     }
 
+    func testDeletingDuringAnEditRemovesTheEditedCopy() async throws {
+        let url = try LivePhotoFixture.makeStill(type: .jpeg, identifier: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await fixture.seed("a", checksum: "aa", file: try Data(contentsOf: url))
+        fixture.server.uploadDelay = 0.4
+        let service = fixture.service
+        let edit = Task { try await service.rotateRemote(immichID: "a", clockwise: true, rotator: ImageRotator()) }
+        try await fixture.server.waitForUploads(1)
+        try await service.deleteRemote(ids: ["a"])
+        try await edit.value
+        XCTAssertEqual(fixture.server.uploadsStarted, 1)
+        XCTAssertEqual(fixture.server.live, [])
+        let current = try await service.currentID(for: "a")
+        XCTAssertEqual(current, "a", "the delete came too late to test anything")
+        let ids = try await visible()
+        XCTAssertEqual(ids, [])
+    }
+
     /// Waiting cannot fix a refusal, so the photo must stay where the user can see it.
     func testRefusedDeleteIsReportedAndNotHidden() async throws {
         try await fixture.seed("a", checksum: "aa")
