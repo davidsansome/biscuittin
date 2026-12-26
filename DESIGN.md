@@ -1532,6 +1532,8 @@ From a full review of the app. Each was reproduced in a test or traced in the co
 - **Any 2xx answer to an upload counted as a backup.** A captive portal's sign-in page did too.
   An upload now succeeds only when the response names the stored asset; anything else pauses
   uploads and is retried, and the duplicate check settles an upload that did land.
+- **`http://10.example.com` counted as a local address**, which hid the unencrypted-connection
+  warning. Private ranges are now matched against whole IPv4 addresses only.
 
 ### Live Photos (2026-12-22)
 

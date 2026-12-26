@@ -47,6 +47,14 @@ final class ImmichTests: XCTestCase {
         XCTAssertTrue(ImmichAuthSession.isInsecureNonLocal(URL(string: "http://172.32.0.1")!))
     }
 
+    /// A public name can start like a private address.
+    func testHostNamesThatLookLikePrivateAddressesAreFlagged() {
+        for host in ["10.example.com", "192.168.example.com", "172.16.example.com", "10.0.0.5.example.com", "10.0.0.500",
+                     "010.0.0.1"] {
+            XCTAssertTrue(ImmichAuthSession.isInsecureNonLocal(URL(string: "http://\(host)")!), host)
+        }
+    }
+
     func testHTTPSIsNeverFlagged() {
         XCTAssertFalse(ImmichAuthSession.isInsecureNonLocal(URL(string: "https://example.com")!))
     }

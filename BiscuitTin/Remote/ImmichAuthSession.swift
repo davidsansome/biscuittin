@@ -294,13 +294,15 @@ final class ImmichAuthSession: @unchecked Sendable {
             return false
         }
         if host == "localhost" || host.hasSuffix(".local") { return false }
-        if host == "127.0.0.1" || host == "::1" { return false }
-        // RFC1918 ranges.
-        if host.hasPrefix("10.") || host.hasPrefix("192.168.") { return false }
-        if host.hasPrefix("172.") {
-            let second = Int(host.split(separator: ".").dropFirst().first.map(String.init) ?? "") ?? 0
-            if (16...31).contains(second) { return false }
+        if host == "::1" { return false }
+        // Only a whole address can be judged by its numbers: "10.example.com" is a public name.
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        // Written the plain way only. Some parsers read "010" as octal, which is a public address.
+        let octets = parts.compactMap { part in UInt8(part).flatMap { String($0) == part ? $0 : nil } }
+        guard parts.count == 4, octets.count == 4 else { return true }
+        switch (octets[0], octets[1]) {
+        case (127, _), (10, _), (192, 168), (172, 16...31): return false   // loopback and RFC 1918
+        default: return true
         }
-        return true
     }
 }
