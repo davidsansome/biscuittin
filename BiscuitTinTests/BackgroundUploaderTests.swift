@@ -25,10 +25,24 @@ final class BackgroundUploaderTests: XCTestCase {
     }
 
     func testCreatedAndDuplicateAreBothSuccess() throws {
-        for status in ["created", "duplicate"] {
+        for status in ["created", "duplicate", "replaced"] {
             let body = Data(#"{"id":"R1","status":"\#(status)"}"#.utf8)
             let result = BackgroundUploader.result(response: response(201), body: body, error: nil)
-            XCTAssertEqual(try result.get()?.id, "R1", status)
+            XCTAssertEqual(try result.get().id, "R1", status)
+        }
+    }
+
+    /// A hotel's sign-in page answers 200 too.
+    func testSuccessWithoutAnAssetIsAFailure() {
+        for body in [Data("<html>Sign in to Wi-Fi</html>".utf8), Data("{}".utf8), Data(), nil,
+                     Data(#"{"id":"","status":"created"}"#.utf8), Data(#"{"id":"req-1","status":"error"}"#.utf8)] {
+            let result = BackgroundUploader.result(response: response(200), body: body, error: nil)
+            XCTAssertThrowsError(try result.get()) { error in
+                XCTAssertEqual(error as? ImmichError, .notImmich)
+                // Not the photo's fault, and every other upload would meet it too.
+                XCTAssertEqual(RetryPolicy.kind(of: error), .transient)
+                XCTAssertTrue(SyncEngine.warrantsServerPause(error))
+            }
         }
     }
 
@@ -77,7 +91,7 @@ final class BackgroundUploaderTests: XCTestCase {
                                                byteCount: 123,
                                                bodyFilename: "body.multipart",
                                                modifiedBeforeExport: nil)
-        let outcome = BackgroundUploader.Outcome(ticket: ticket, result: .success(nil))
+        let outcome = BackgroundUploader.Outcome(ticket: ticket, result: .success(Immich.UploadResponse(id: "R1", status: "created")))
 
         // Before a handler is registered, undelivered outcomes count as pending.
         uploader.deliver(outcome)

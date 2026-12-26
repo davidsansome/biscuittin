@@ -498,6 +498,19 @@ enum Immich {
     struct UploadResponse: Decodable {
         let id: String
         let status: String            // "created" | "duplicate" | "replaced"
+
+        init(id: String, status: String) {
+            self.id = id
+            self.status = status
+        }
+
+        /// nil unless this is Immich saying which asset it stored: a proxy can answer 200 with
+        /// JSON of its own.
+        init?(serverAnswer data: Data) {
+            guard let decoded = try? JSONDecoder().decode(Self.self, from: data), !decoded.id.isEmpty,
+                  ["created", "duplicate", "replaced"].contains(decoded.status) else { return nil }
+            self = decoded
+        }
     }
 
     // MARK: - Parsing helpers

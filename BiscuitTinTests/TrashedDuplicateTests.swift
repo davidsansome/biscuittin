@@ -82,6 +82,5 @@ final class TrashedDuplicateTests: XCTestCase {
     func testOnlyADuplicateNeedsATrashCheck() {
         XCTAssertTrue(SyncEngine.needsTrashCheck(Immich.UploadResponse(id: "a", status: "duplicate")))
         XCTAssertFalse(SyncEngine.needsTrashCheck(Immich.UploadResponse(id: "a", status: "created")))
-        XCTAssertFalse(SyncEngine.needsTrashCheck(nil))
     }
 }

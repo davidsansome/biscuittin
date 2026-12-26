@@ -290,7 +290,7 @@ actor ImmichClient {
         }
         guard let http = response as? HTTPURLResponse else { throw ImmichError.unreachable }
         if let error = Self.error(forStatus: http.statusCode, body: data) { throw error }
-        let decoded: Immich.UploadResponse = try decode(data)
+        guard let decoded = Immich.UploadResponse(serverAnswer: data) else { throw ImmichError.notImmich }
         return ReplacementUpload(id: decoded.id, isDuplicate: decoded.status == "duplicate",
                                  checksumHex: checksum)
     }

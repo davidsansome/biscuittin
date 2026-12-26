@@ -34,7 +34,7 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
 
     struct Outcome: Sendable {
         let ticket: Ticket
-        let result: Result<Immich.UploadResponse?, Error>
+        let result: Result<Immich.UploadResponse, Error>
     }
 
     /// Multipart bodies waiting for the daemon. Not the temporary directory: iOS may clear that
@@ -169,14 +169,19 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
     }
 
     static func result(response: URLResponse?, body: Data?,
-                       error: Error?) -> Result<Immich.UploadResponse?, Error> {
+                       error: Error?) -> Result<Immich.UploadResponse, Error> {
         if let error { return .failure(error) }
         guard let http = response as? HTTPURLResponse else {
             return .failure(URLError(.badServerResponse))
         }
         switch http.statusCode {
         case 200..<300:
-            return .success(body.flatMap { try? JSONDecoder().decode(Immich.UploadResponse.self, from: $0) })
+            // Only Immich naming the asset proves it was stored. A hotel's sign-in page or a proxy
+            // also answers 200, and believing it would mark the photo backed up for good.
+            guard let upload = body.flatMap(Immich.UploadResponse.init(serverAnswer:)) else {
+                return .failure(ImmichError.notImmich)
+            }
+            return .success(upload)
         case 401, 403:
             return .failure(ImmichError.unauthorized)
         default:

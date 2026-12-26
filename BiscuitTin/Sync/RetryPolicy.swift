@@ -32,7 +32,7 @@ enum RetryPolicy {
         }
         if let immich = error as? ImmichError {
             switch immich {
-            case .unreachable:
+            case .unreachable, .notImmich:
                 return .transient
             case .unauthorized, .notConfigured:
                 return .authentication

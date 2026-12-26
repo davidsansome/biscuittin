@@ -704,7 +704,7 @@ actor SyncEngine {
     }
 
     /// Records a video that reached the server, and links it to its still.
-    private func recordMotion(_ response: Immich.UploadResponse?, ticket: BackgroundUploader.Ticket) async {
+    private func recordMotion(_ response: Immich.UploadResponse, ticket: BackgroundUploader.Ticket) async {
         let identifier = ticket.localIdentifier
         do {
             let writer = try database.writer()
@@ -712,10 +712,9 @@ actor SyncEngine {
             // is out of date then, and must not be linked over it.
             guard try await writer.read({ db in try MotionQueue.entry(db, identifier)?.state }) == .uploading
             else { return }
-            guard let motionID = response?.id,
-                  let stillID = try await remoteLibrary.immichID(forLocalIdentifier: identifier) else {
-                // Uploading it again reports the id of the copy the server already has.
-                await updateMotion { db in try MotionQueue.markOwed(db, identifier, motionID: response?.id, now: Date()) }
+            let motionID = response.id
+            guard let stillID = try await remoteLibrary.immichID(forLocalIdentifier: identifier) else {
+                await updateMotion { db in try MotionQueue.markOwed(db, identifier, motionID: motionID, now: Date()) }
                 return
             }
             let client = try makeClient()
@@ -811,7 +810,7 @@ actor SyncEngine {
             do {
                 // "duplicate" is success too: the server already had these bytes, but possibly
                 // in its trash, which is no backup.
-                if let response, Self.needsTrashCheck(response) {
+                if Self.needsTrashCheck(response) {
                     do {
                         try await remoteLibrary.ensureLive(immichID: response.id, client: try makeClient())
                     } catch {
@@ -824,26 +823,18 @@ actor SyncEngine {
                 try await mark(identifier, state: .uploaded, error: nil, checksum: ticket.checksumHex,
                                modifiedAt: ticket.modifiedBeforeExport)
                 let writer = try database.writer()
-                if let remoteID = response?.id {
-                    try await writer.write { db in
-                        try db.execute(sql: """
-                            INSERT INTO facet_links (checksum_hex, local_identifier, immich_id)
-                            VALUES (?, ?, ?)
-                            ON CONFLICT(checksum_hex) DO UPDATE SET
-                                local_identifier = excluded.local_identifier,
-                                immich_id = excluded.immich_id
-                            """, arguments: [ticket.checksumHex, identifier, remoteID])
-                    }
-                    noteLinksChanged()
-                    await queueReconcileIfEdited(identifier: identifier, immichID: remoteID,
-                                                 since: ticket.modifiedBeforeExport)
-                } else {
-                    // No body to name the server asset; a later sync completes the link by checksum.
-                    try await writer.write { db in
-                        try Self.upsertLocalFacetLink(db, checksumHex: ticket.checksumHex,
-                                                      localIdentifier: identifier)
-                    }
+                try await writer.write { db in
+                    try db.execute(sql: """
+                        INSERT INTO facet_links (checksum_hex, local_identifier, immich_id)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(checksum_hex) DO UPDATE SET
+                            local_identifier = excluded.local_identifier,
+                            immich_id = excluded.immich_id
+                        """, arguments: [ticket.checksumHex, identifier, response.id])
                 }
+                noteLinksChanged()
+                await queueReconcileIfEdited(identifier: identifier, immichID: response.id,
+                                             since: ticket.modifiedBeforeExport)
                 serverPause.reset()
                 clearServerPause()
                 Log.sync.info("Uploaded \(ticket.filename, privacy: .public) (\(ticket.byteCount) bytes)")
@@ -862,8 +853,8 @@ actor SyncEngine {
             let cancelled = (error as? URLError)?.code == .cancelled
             if cancelled || NetworkMonitor.isConnectivityError(error) || networkWait != nil {
                 // Resumes as soon as the network allows.
-            } else if kind == .transient, case ImmichError.http = error {
-                // The server answered but could not take it; it is asked again after a pause.
+            } else if Self.warrantsServerPause(error) {
+                // Something answered but did not take it; it is asked again after a pause.
                 pauseForServer()
                 refill = false
             } else if kind != .transient {
@@ -889,9 +880,17 @@ actor SyncEngine {
         await publishStatus(uploading: false)
     }
 
+    static func warrantsServerPause(_ error: Error) -> Bool {
+        guard RetryPolicy.kind(of: error) == .transient else { return false }
+        switch error as? ImmichError {
+        case .http, .notImmich: return true
+        default: return false
+        }
+    }
+
     /// Whether an upload the server accepted needs its asset checked for being in the trash.
-    static func needsTrashCheck(_ response: Immich.UploadResponse?) -> Bool {
-        response?.status == "duplicate"
+    static func needsTrashCheck(_ response: Immich.UploadResponse) -> Bool {
+        response.status == "duplicate"
     }
 
     private func makeClient() throws -> ImmichClient {
