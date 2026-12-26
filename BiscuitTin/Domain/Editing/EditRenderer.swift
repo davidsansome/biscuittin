@@ -115,6 +115,11 @@ enum EditRenderer {
     /// - Parameter keepsIdentity: true when this replaces the photo's own rendition. A new photo
     ///   must not take the metadata that ties the original to, say, its Live Photo video.
     static func write(_ recipe: EditRecipe, source: URL, type: UTType, keepsIdentity: Bool) throws -> URL {
+        // Rotating again starts from the original, which can be animated.
+        if keepsIdentity, recipe == EditRecipe(quarterTurns: recipe.quarterTurns),
+           let animated = try ImageRotator.rotateAnimation(at: source, turns: recipe.quarterTurns, type: type) {
+            return animated
+        }
         var image = try render(recipe, fileURL: source)
         if type == .jpeg, image.hasAlpha {
             // As in resized copies: JPEG has no transparency.

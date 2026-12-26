@@ -35,6 +35,10 @@ extension RemoteLibraryService {
                 guard try await self.currentID(for: locked) == locked else { return false }
                 do {
                     return try await self.rotateRemoteLocked(immichID: locked, quarterTurns: quarterTurns, rotator: rotator)
+                } catch RotationError.animationWouldBeLost {
+                    // It would be refused every time.
+                    try await self.clearPendingEdit(self.queuedEdit(immichID: locked))
+                    throw RotationError.animationWouldBeLost
                 } catch {
                     // Recorded before the next rotation may start. An upload that landed holds
                     // these turns and any queued before them.

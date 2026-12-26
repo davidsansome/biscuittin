@@ -1590,6 +1590,9 @@ From a full review of the app. Each was reproduced in a test or traced in the co
 - **Deleting or editing one of two identical photos removed the other's backup.** They share one
   server copy, linked to only one of them. Deleting now hands the copy over to the photo that
   stays, and editing leaves it in place beside the edited one.
+- **Rotating an animated GIF kept only its first frame**, and on the server that replaced the
+  original. Every frame of a GIF or animated PNG is now rotated. Where the result could not be
+  animated, such as a WebP or a JPEG that Photos asks for, the rotation is refused.
 
 ### Live Photos (2026-12-22)
 

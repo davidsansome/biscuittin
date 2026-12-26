@@ -31,6 +31,7 @@ enum RotationError: LocalizedError {
     case missingImageSource
     case renderFailed
     case assetUnavailable
+    case animationWouldBeLost
 
     var errorDescription: String? {
         switch self {
@@ -38,6 +39,7 @@ enum RotationError: LocalizedError {
         case .missingImageSource: return "The original file couldn’t be read."
         case .renderFailed: return "The rotated image couldn’t be created."
         case .assetUnavailable: return "This item is no longer available."
+        case .animationWouldBeLost: return "Rotating this would lose its animation."
         }
     }
 }

@@ -43,6 +43,14 @@ struct ImageRotator: AssetRotator {
     // MARK: - Implementation
 
     func rotate(fileURL: URL, clockwise: Bool, preferredUTI: String?) throws -> URL {
+        if let animation = Self.animation(at: fileURL) {
+            // PhotoKit may ask for a JPEG, and some formats can be read but not written.
+            guard let type = UTType(animation.type), [.gif, .png].contains(type),
+                  outputType(preferredUTI: preferredUTI, sourceURL: fileURL) == type else {
+                throw RotationError.animationWouldBeLost
+            }
+            return try Self.rotateFrames(of: animation.source, type: type, turns: clockwise ? 1 : 3)
+        }
         // `.applyOrientationProperty` bakes any existing EXIF orientation into the pixel data,
         // so the transform below always operates on what the user actually sees.
         guard let source = CIImage(contentsOf: fileURL,
@@ -87,6 +95,61 @@ struct ImageRotator: AssetRotator {
             try? FileManager.default.removeItem(at: outputURL)
             throw RotationError.renderFailed
         }
+        return outputURL
+    }
+
+    /// Set for a file with several frames to play. HEIC files can also hold several images, but
+    /// those are not frames.
+    private static func animation(at url: URL) -> (source: CGImageSource, type: String)? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetCount(source) > 1,
+              let type = CGImageSourceGetType(source) as String?,
+              [UTType.gif.identifier, UTType.png.identifier, UTType.webP.identifier, "public.heics"].contains(type) else { return nil }
+        return (source, type)
+    }
+
+    /// Turns every frame of an animated file, or returns nil if it is not one.
+    static func rotateAnimation(at url: URL, turns: Int, type: UTType) throws -> URL? {
+        guard let animation = animation(at: url) else { return nil }
+        guard animation.type == type.identifier, [.gif, .png].contains(type) else { throw RotationError.animationWouldBeLost }
+        return try rotateFrames(of: animation.source, type: type, turns: turns)
+    }
+
+    /// Each frame keeps its own properties, which hold how long it is shown.
+    private static func rotateFrames(of source: CGImageSource, type: UTType, turns: Int) throws -> URL {
+        let count = CGImageSourceGetCount(source)
+        let outputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rotate-\(UUID().uuidString)")
+            .appendingPathExtension(type.preferredFilenameExtension ?? "gif")
+        guard let destination = CGImageDestinationCreateWithURL(outputURL as CFURL, type.identifier as CFString,
+                                                                count, nil) else { throw RotationError.renderFailed }
+        // How often the animation repeats.
+        if let properties = CGImageSourceCopyProperties(source, nil) {
+            CGImageDestinationSetProperties(destination, properties)
+        }
+        // Or the source keeps every decoded frame until the end.
+        let uncached = [kCGImageSourceShouldCache: false] as CFDictionary
+        var isFinished = false
+        defer { if !isFinished { try? FileManager.default.removeItem(at: outputURL) } }
+        let turn: CGImagePropertyOrientation = [.up, .right, .down, .left][((turns % 4) + 4) % 4]
+        for index in 0..<count {
+            try autoreleasepool {
+                guard let frame = CGImageSourceCreateImageAtIndex(source, index, uncached) else { throw RotationError.renderFailed }
+                var properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] ?? [:]
+                let orientation = (properties[kCGImagePropertyOrientation] as? UInt32)
+                    .flatMap(CGImagePropertyOrientation.init(rawValue:)) ?? .up
+                let turned = CIImage(cgImage: frame).oriented(orientation).oriented(turn)
+                guard let output = ciContext.createCGImage(turned, from: turned.extent) else {
+                    throw RotationError.renderFailed
+                }
+                properties[kCGImagePropertyOrientation] = CGImagePropertyOrientation.up.rawValue
+                if let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+                    properties[kCGImagePropertyTIFFDictionary] = tiff.filter { $0.key != kCGImagePropertyTIFFOrientation }
+                }
+                CGImageDestinationAddImage(destination, output, properties as CFDictionary)
+            }
+        }
+        isFinished = CGImageDestinationFinalize(destination)
+        guard isFinished else { throw RotationError.renderFailed }
         return outputURL
     }
 
