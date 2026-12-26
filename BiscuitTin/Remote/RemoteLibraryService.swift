@@ -267,6 +267,14 @@ actor RemoteLibraryService {
         var lineCount = 0
         var hasCorruptHeader = false
 
+        /// An empty batch for the lines after this one's. `acks` are this batch's as sent.
+        func next(after acks: Immich.SyncAcks) -> SyncBatch {
+            var batch = SyncBatch()
+            batch.acks = acks.forFollowingLines
+            batch.hasCorruptHeader = hasCorruptHeader
+            return batch
+        }
+
         /// Returns `false` when a known line type failed to decode (so its checkpoint must not be acked).
         mutating func add(type: String, line: Data, decoder: JSONDecoder) -> Bool {
             lineCount += 1
@@ -402,16 +410,15 @@ actor RemoteLibraryService {
 
                     if chunk.lineCount >= maxLinesPerCommit
                         || ContinuousClock.now - lastCommit >= Self.commitInterval {
-                        try await commit(chunk, replay: &replay, isLast: false, client: client,
+                        chunk = try await commit(chunk, replay: &replay, isLast: false, client: client,
                                          isSignedIn: isSignedIn, generation: generation, startedAt: startedAt,
                                          totals: &totals)
-                        chunk = SyncBatch()
                         lastCommit = .now
                     }
                 }
                 progress?(received)
             }
-            try await commit(chunk, replay: &replay, isLast: true, client: client,
+            _ = try await commit(chunk, replay: &replay, isLast: true, client: client,
                              isSignedIn: isSignedIn, generation: generation, startedAt: startedAt,
                                          totals: &totals)
         } catch ImmichError.unauthorized {
@@ -425,11 +432,12 @@ actor RemoteLibraryService {
 
     /// Writes one chunk, tells the timeline and the partner screens, then acks it. Acking only
     /// after the write means an interrupted sync resumes from the last chunk that was stored.
+    /// - Returns: an empty chunk to go on with.
     private func commit(_ chunk: SyncBatch, replay: inout ReplaySweep?, isLast: Bool,
                         client: ImmichClient, isSignedIn: () -> Bool, generation: UInt64,
-                        startedAt: Date, totals: inout SyncTotals) async throws {
+                        startedAt: Date, totals: inout SyncTotals) async throws -> SyncBatch {
         let sweeps = isLast && replay != nil
-        guard chunk.lineCount > 0 || sweeps else { return }
+        guard chunk.lineCount > 0 || sweeps else { return chunk }
         replay?.record(chunk)
 
         // Signing out or switching accounts mid-download wipes the cache and bumps
@@ -460,6 +468,7 @@ actor RemoteLibraryService {
             guard generation == sessionGeneration, isSignedIn() else { throw CancellationError() }
             try await client.syncAck(acks.all)
         }
+        return chunk.next(after: acks)
     }
 
     // MARK: - Persistence

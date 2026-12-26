@@ -457,6 +457,14 @@ enum Immich {
 
         var all: [String] { Array(latestByCheckpoint.values) }
 
+        /// For the lines that follow these. An ack covers everything before it, so one from a
+        /// later part of the stream must not cover a line that failed in this one.
+        var forFollowingLines: SyncAcks {
+            var acks = SyncAcks()
+            acks.taintedCheckpoints = taintedCheckpoints
+            return acks
+        }
+
         private static func checkpoint(of ack: String) -> String {
             String(ack.prefix { $0 != "|" })
         }

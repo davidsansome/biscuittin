@@ -338,6 +338,23 @@ final class RemotePersistenceFixesTests: XCTestCase {
         XCTAssertTrue(acks.contains("AssetExifV1|ok"), "Unaffected checkpoint should still be acked: \(acks)")
     }
 
+    /// Each line is a chunk of its own here, as in a sync too long to commit at once.
+    func testLaterChunksDoNotAckPastACorruptLine() async throws {
+        let recorder = RequestRecorder()
+        let corruptAsset = #"{"type":"AssetV2","data":{"notAnAsset":true},"ack":"AssetV2|bad"}"#
+        let exif = #"{"type":"AssetExifV1","data":{"assetId":"a1","latitude":1.0,"longitude":2.0},"ack":"AssetExifV1|ok"}"#
+        let lines = [corruptAsset, assetLine(id: "a1", visibility: "timeline", ack: "AssetV2|2"), exif]
+        await recorder.stub(path: "/api/sync/stream", json: lines.joined(separator: "\n"))
+        await recorder.stub(path: "/api/sync/ack", json: "", status: 204)
+        let service = makeService(client: makeClient(recorder), maxLinesPerCommit: 1)
+        try await service.syncStream(client: makeClient(recorder), reset: false, isSignedIn: { true })
+
+        let acks = await recorder.requests.filter { $0.path == "/api/sync/ack" }.compactMap(\.body)
+            .map { String(decoding: $0, as: UTF8.self) }
+        XCTAssertFalse(acks.contains { $0.contains("AssetV2|") }, "\(acks)")
+        XCTAssertTrue(acks.contains { $0.contains("AssetExifV1|ok") }, "\(acks)")
+    }
+
     // MARK: - 9. PendingEditRecord remote-only rotation composition
 
     func testRemoteOnlyRotationsComposeMod4AndRemoveWhenZero() async throws {
