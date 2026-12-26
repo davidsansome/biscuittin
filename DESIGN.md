@@ -1548,6 +1548,9 @@ From a full review of the app. Each was reproduced in a test or traced in the co
   from an earlier one only returns the photo to the queue.
 - **A late 401 from an old upload could end a new sign-in.** A refused upload now makes the engine check the current credential against
   `/users/me`, and only that being refused expires the session.
+- **API keys followed redirects to other hosts.** `URLSession` strips only `Authorization`.
+  `RedirectGuard` strips both, unless the host and port are the same or HTTP became HTTPS. Background
+  uploads and video playback are not covered: iOS follows their redirects without asking the app.
 
 ### Live Photos (2026-12-22)
 

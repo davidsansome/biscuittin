@@ -56,6 +56,38 @@ final class ImmichTransportTests: XCTestCase {
         XCTAssertNil(session.revokeOnServer(), "an API key is not a session")
     }
 
+    func testAPIKeyDoesNotFollowARedirectToAnotherHost() async throws {
+        let other = try LoopbackServer { _ in LoopbackServer.response("200 OK", body: #"{"id":"u"}"#) }
+        let otherURL = try await other.start()
+        defer { other.stop() }
+        // Another name for this machine is another host as far as URLSession can tell.
+        let elsewhere = "http://localhost:\(otherURL.port!)/api/users/me"
+        let server = try LoopbackServer { _ in
+            LoopbackServer.response("302 Found", headers: ["Location: \(elsewhere)"])
+        }
+        let url = try await server.start()
+        defer { server.stop() }
+
+        _ = try await ImmichClient(baseURL: url, credentialProvider: { .apiKey("KEY") }).me()
+        XCTAssertEqual(server.requests.first?.headers["x-api-key"], "KEY")
+        XCTAssertEqual(other.requests.count, 1)
+        XCTAssertNil(other.requests.first?.headers["x-api-key"])
+    }
+
+    func testCredentialsSurviveAnUpgradeToHTTPS() {
+        func keeps(_ source: String, _ target: String) -> Bool {
+            RedirectGuard.keepsCredentials(from: URL(string: source), to: URL(string: target))
+        }
+        XCTAssertTrue(keeps("http://nas:2283/api", "https://nas/api"))
+        XCTAssertTrue(keeps("https://photos.example.com/api", "https://PHOTOS.example.com/api/"))
+        XCTAssertFalse(keeps("https://photos.example.com", "http://photos.example.com"))
+        XCTAssertFalse(keeps("https://photos.example.com", "https://example.com"))
+        XCTAssertTrue(keeps("https://nas/api", "https://nas:443/api"))
+        XCTAssertFalse(keeps("http://nas:2283/api", "http://nas:8080/api"))
+        XCTAssertFalse(keeps("https://nas:2283/api", "https://nas:8080/api"))
+        XCTAssertFalse(keeps("http://nas/api", "ftp://nas/api"))
+    }
+
     func testCookiesFromEarlierVersionsAreRemoved() throws {
         let storage = HTTPCookieStorage.sharedCookieStorage(forGroupContainerIdentifier: "cookie-test-" + UUID().uuidString)
         storage.setCookie(try XCTUnwrap(HTTPCookie(properties: [
