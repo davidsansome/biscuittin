@@ -565,7 +565,9 @@ actor SyncEngine {
                     SET state = ?, last_error = NULL, next_attempt_at = 0, retry_count = 0, updated_at = ?
                     WHERE local_identifier = ?
                     """, arguments: [BackupStateRecord.State.uploaded.rawValue, now, entry.id])
-                if let assetID = entry.assetID {
+                // No row: the photo was deleted while the server was being asked.
+                if let assetID = entry.assetID, db.changesCount > 0 {
+                    try RemoteLibraryService.forgetDeletion(db, of: assetID)
                     try db.execute(sql: """
                         UPDATE facet_links SET immich_id = ?
                         WHERE local_identifier = ?
@@ -899,6 +901,7 @@ actor SyncEngine {
                 let isRecorded = try await writer.write { [session] db -> Bool in
                     // Signing out wipes the cache, perhaps since the check above.
                     guard ticket.signInID == nil || ticket.signInID == session.signInID else { return false }
+                    try RemoteLibraryService.forgetDeletion(db, of: response.id)
                     try Self.markUploaded(db, ticket)
                     try db.execute(sql: """
                         INSERT INTO facet_links (checksum_hex, local_identifier, immich_id)

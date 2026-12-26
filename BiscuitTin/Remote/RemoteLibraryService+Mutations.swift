@@ -452,27 +452,9 @@ extension RemoteLibraryService {
                 let placeholders = databaseQuestionMarks(count: chunk.count)
                 try db.execute(sql: "UPDATE remote_assets SET is_trashed = 0 WHERE immich_id IN (\(placeholders))",
                                arguments: StatementArguments(chunk))
-            }
-        }
-        changesContinuation.yield(.assets(Set(ids)))
-    }
-
-    func deleteRemote(ids: [String]) async throws {
-        guard !ids.isEmpty else { return }
-        let client = try makeClient()
-        try await trashOnServer(ids, client: client)
-
-        let writer = try database.writer()
-        try await writer.write { db in
-            for start in stride(from: 0, to: ids.count, by: 500) {
-                let chunk = Array(ids[start..<min(start + 500, ids.count)])
-                let placeholders = databaseQuestionMarks(count: chunk.count)
-                try db.execute(sql: "UPDATE remote_assets SET is_trashed = 1 WHERE immich_id IN (\(placeholders))",
-                               arguments: StatementArguments(chunk))
-                try db.execute(sql: "UPDATE facet_links SET immich_id = NULL WHERE immich_id IN (\(placeholders))",
+                try db.execute(sql: "DELETE FROM deleted_assets WHERE immich_id IN (\(placeholders))",
                                arguments: StatementArguments(chunk))
             }
-            try db.execute(sql: "DELETE FROM facet_links WHERE local_identifier IS NULL AND immich_id IS NULL")
         }
         changesContinuation.yield(.assets(Set(ids)))
     }

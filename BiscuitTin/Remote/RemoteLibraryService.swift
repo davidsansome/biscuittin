@@ -104,7 +104,7 @@ actor RemoteLibraryService {
     private var activeSyncTask: Task<Void, Error>?
     /// Incremented on every cache wipe or account switch so an in-flight sync from a previous
     /// session can never commit into or mark `last_synced_at` for a newer session.
-    private var sessionGeneration: UInt64 = 0
+    private(set) var sessionGeneration: UInt64 = 0
     /// The actor is re-entrant across `await`, and launch, foreground and the background task
     /// each start a drain.
     var isRetryingEdits = false
@@ -527,6 +527,8 @@ actor RemoteLibraryService {
                                    arguments: StatementArguments(chunk))
                     try db.execute(sql: "UPDATE facet_links SET immich_id = NULL WHERE immich_id IN (\(placeholders))",
                                    arguments: StatementArguments(chunk))
+                    try db.execute(sql: "DELETE FROM deleted_assets WHERE immich_id IN (\(placeholders))",
+                                   arguments: StatementArguments(chunk))
                 }
                 releasedLink = true
             }
@@ -617,7 +619,8 @@ actor RemoteLibraryService {
         return try database.writer().read { db in
             try Row.fetchAll(db, sql: """
                 SELECT \(RemoteAssetRecord.stubColumns) FROM remote_assets
-                WHERE is_trashed = 0 ORDER BY capture_at DESC
+                WHERE is_trashed = 0 AND immich_id NOT IN (SELECT immich_id FROM deleted_assets)
+                ORDER BY capture_at DESC
                 """).map(RemoteAssetRecord.stub(row:))
         }
     }
@@ -633,7 +636,8 @@ actor RemoteLibraryService {
                 let chunk = Array(all[start..<min(start + 500, all.count)])
                 stubs += try Row.fetchAll(db, sql: """
                     SELECT \(RemoteAssetRecord.stubColumns) FROM remote_assets
-                    WHERE is_trashed = 0 AND immich_id IN (\(databaseQuestionMarks(count: chunk.count)))
+                    WHERE is_trashed = 0 AND immich_id NOT IN (SELECT immich_id FROM deleted_assets)
+                      AND immich_id IN (\(databaseQuestionMarks(count: chunk.count)))
                     """, arguments: StatementArguments(chunk)).map(RemoteAssetRecord.stub(row:))
             }
             return stubs
@@ -867,6 +871,7 @@ actor RemoteLibraryService {
                              BackupStateRecord.State.failed.rawValue])
         try db.execute(sql: "DELETE FROM motion_replacements")
         try db.execute(sql: "DELETE FROM replaced_assets")
+        try db.execute(sql: "DELETE FROM deleted_assets")
         try MotionQueue.requeue(db)
     }
 

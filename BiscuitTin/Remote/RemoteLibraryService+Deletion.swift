@@ -3,6 +3,86 @@ import GRDB
 
 extension RemoteLibraryService {
 
+    /// Deletes server assets, now or as soon as the server can be reached. They disappear here
+    /// at once either way. Throws, leaving them in place, only when waiting would not help.
+    func deleteRemote(ids: [String]) async throws {
+        guard !ids.isEmpty else { return }
+        let ids = try await noteDeleted(ids)
+        do {
+            try await sendDeletions()
+        } catch where RetryPolicy.kind(of: error) == .transient {
+            Log.immich.info("Delete waiting for the server: \(error.localizedDescription, privacy: .public)")
+        } catch {
+            try await withdrawDeletions(ids)
+            throw error
+        }
+    }
+
+    /// - Returns: `ids`, and what has replaced any of them since the caller looked.
+    private func noteDeleted(_ ids: [String]) async throws -> [String] {
+        let all = try await database.writer().write { db in
+            let all = Set(ids).union(try ids.map { try Self.currentID(for: $0, in: db) })
+            for id in all { try Self.noteDeleted(db, id) }
+            try db.execute(sql: "DELETE FROM facet_links WHERE local_identifier IS NULL AND immich_id IS NULL")
+            return Array(all)
+        }
+        changesContinuation.yield(.assets(Set(all)))
+        return all
+    }
+
+    static func isDeleted(_ db: Database, _ id: String) throws -> Bool {
+        try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM deleted_assets WHERE immich_id = ?)",
+                          arguments: [id]) ?? false
+    }
+
+    /// Hides an asset, and leaves its deletion to `sendDeletions`.
+    static func noteDeleted(_ db: Database, _ id: String) throws {
+        try db.execute(sql: """
+            INSERT INTO deleted_assets (immich_id, deleted_at) VALUES (?, ?)
+            ON CONFLICT(immich_id) DO UPDATE SET deleted_at = excluded.deleted_at, confirmed_at = NULL
+            """, arguments: [id, Date().timeIntervalSince1970])
+        try db.execute(sql: "UPDATE facet_links SET immich_id = NULL WHERE immich_id = ?", arguments: [id])
+    }
+
+    /// The asset is wanted again: a photo on this device has just been matched to it.
+    static func forgetDeletion(_ db: Database, of id: String) throws {
+        try db.execute(sql: "DELETE FROM deleted_assets WHERE immich_id = ?", arguments: [id])
+    }
+
+    private func withdrawDeletions(_ ids: [String]) async throws {
+        try await database.writer().write { db in
+            for id in ids {
+                try db.execute(sql: "DELETE FROM deleted_assets WHERE immich_id = ? AND confirmed_at IS NULL",
+                               arguments: [id])
+            }
+        }
+        changesContinuation.yield(.assets(Set(ids)))
+    }
+
+    /// Tells the server about every delete it has not accepted yet.
+    func sendDeletions() async throws {
+        let ids = try await database.writer().read { db in
+            try String.fetchAll(db, sql: "SELECT immich_id FROM deleted_assets WHERE confirmed_at IS NULL ORDER BY deleted_at")
+        }
+        guard !ids.isEmpty else { return }
+        let client = try makeClient()
+        let generation = sessionGeneration
+        for start in stride(from: 0, to: ids.count, by: 500) {
+            let chunk = Array(ids[start..<min(start + 500, ids.count)])
+            try await trashOnServer(chunk, client: client)
+            // The account may have changed meanwhile, and the cache with it.
+            guard generation == sessionGeneration else { return }
+            try await database.writer().write { db in
+                let marks = databaseQuestionMarks(count: chunk.count)
+                try db.execute(sql: "UPDATE remote_assets SET is_trashed = 1 WHERE immich_id IN (\(marks))",
+                               arguments: StatementArguments(chunk))
+                try db.execute(sql: "UPDATE deleted_assets SET confirmed_at = ? WHERE immich_id IN (\(marks))",
+                               arguments: [Date().timeIntervalSince1970] + StatementArguments(chunk))
+            }
+            changesContinuation.yield(.assets(Set(chunk)))
+        }
+    }
+
     /// Moves assets to the server's trash. Immich refuses a whole batch if it does not know one
     /// of the ids, so a refused batch is halved until only those are left. They are already
     /// gone, which is what was asked for.

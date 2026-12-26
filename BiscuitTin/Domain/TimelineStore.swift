@@ -62,6 +62,9 @@ actor TimelineStore {
     /// The token the boot-cache index was saved with, until launch has replayed from it.
     private var bootCacheChangeToken: PHPersistentChangeToken?
     private var isLive = false
+    /// Photos being deleted everywhere. PhotoKit reports one gone before its server copy is
+    /// hidden, and the usual fallback would then show that copy, with no picture for it.
+    private var deletingLocalIDs = Set<String>()
 
     private var emitPending = false
     /// Ids whose contents changed since the last emitted snapshot (see `reconfiguredIDs`).
@@ -407,7 +410,7 @@ actor TimelineStore {
             applyChange(.remove(removedAssetIDs))
 
             if let remoteState {
-                let promoted = removedLocalIDs.flatMap { remoteState.remoteStubs(linkedTo: $0) }
+                let promoted = removedLocalIDs.filter { !deletingLocalIDs.contains($0) }.flatMap { remoteState.remoteStubs(linkedTo: $0) }
                 if !promoted.isEmpty {
                     applyChange(.insert(promoted))
                 }
@@ -442,6 +445,25 @@ actor TimelineStore {
             }
             applyChange(.update(stubs))
         }
+    }
+
+    func willDelete(localIdentifiers: [String]) {
+        deletingLocalIDs.formUnion(localIdentifiers)
+    }
+
+    /// - Parameter hiddenRemoteIDs: server copies now hidden. Re-read before the next merge
+    ///   rather than when `changes` is next drained.
+    func didFinishDeleting(localIdentifiers: [String], hiddenRemoteIDs: [String]) {
+        deletingLocalIDs.subtract(localIdentifiers)
+        guard !hiddenRemoteIDs.isEmpty else { return }
+        // At once: PhotoKit may only now be about to report the photo gone.
+        if var state = remoteState {
+            remoteState = nil
+            _ = state.update(stubsFor: Set(hiddenRemoteIDs), stubs: [], linksFor: Set(hiddenRemoteIDs), links: [:])
+            remoteState = state
+        }
+        noteRemoteChange(.assets(Set(hiddenRemoteIDs)))
+        applyChange(.remove(hiddenRemoteIDs.map(AssetID.remote)))
     }
 
     /// Splices a mutation into the sorted index without rebuilding it.

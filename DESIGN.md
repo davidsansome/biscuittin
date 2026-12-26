@@ -1014,8 +1014,8 @@ Non-negotiable rules for every implementing agent. PR-blocking, not aspirational
 - **Offline**: `RemoteLibraryService` and `ImageLoader` fail soft — grid shows
   cached thumbs; uncached remote thumbs show a placeholder tile; remote-only
   videos can't play offline ("Server unreachable" overlay on the poster); actions
-  on remote facets while offline fail with a toast (no offline mutation queue in
-  v1, **except** uploads which are inherently queued).
+  on remote facets while offline fail with a toast. Queued instead: uploads, the server half of an
+  edit (D22), and deletes, which are hidden at once and sent later (`deleted_assets`).
 - **Info.plist / entitlements**: `NSPhotoLibraryUsageDescription`,
   `NSPhotoLibraryAddUsageDescription`, BackgroundModes (`processing`, background
   URLSession), `BGTaskSchedulerPermittedIdentifiers`, ATS per D14. (Reverse
@@ -1567,6 +1567,10 @@ From a full review of the app. Each was reproduced in a test or traced in the co
 - **One photo the server no longer had made a whole delete fail**, after the local copies were
   gone: Immich refuses a batch that names an unknown asset. The batch is now split until only
   the unknown ones are left out.
+- **Deleting a backed-up photo offline deleted only the phone's copy.** Its server copy took its
+  place in the grid as a blank tile, and stayed. Deletes are now stored in `deleted_assets`,
+  hidden at once, and sent when the server can be reached. §13 used to rule out an offline
+  queue for this.
 
 ### Live Photos (2026-12-22)
 

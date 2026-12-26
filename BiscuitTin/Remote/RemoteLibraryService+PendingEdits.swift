@@ -95,6 +95,11 @@ extension RemoteLibraryService {
         defer { isRetryingEdits = false }
 
         do {
+            try await sendDeletions()
+        } catch {
+            Log.immich.info("Queued deletes still waiting: \(error.localizedDescription, privacy: .public)")
+        }
+        do {
             try await relinkSupersededMotions()
         } catch {
             Log.immich.error("Couldn't re-link an edited Live Photo: \(error.localizedDescription, privacy: .public)")

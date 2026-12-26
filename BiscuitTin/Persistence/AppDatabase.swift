@@ -278,6 +278,18 @@ final class AppDatabase: @unchecked Sendable {
             try db.execute(sql: "UPDATE pending_edits SET payload = NULL WHERE uploaded_id IS NOT NULL")
         }
 
+        migrator.registerMigration("v10-deleted-assets") { db in
+            // Server assets the user has deleted here. Hidden from the moment of the delete, and
+            // kept until the server purges or restores them, so neither a restart, nor being
+            // offline, nor an edit still on its way brings them back.
+            try db.create(table: "deleted_assets") { t in
+                t.primaryKey("immich_id", .text)
+                t.column("deleted_at", .double).notNull()
+                // When the server accepted it; null while it has yet to be told.
+                t.column("confirmed_at", .double)
+            }
+        }
+
         return migrator
     }
 }

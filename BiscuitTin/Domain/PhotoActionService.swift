@@ -348,22 +348,27 @@ actor PhotoActionService {
         // Local first: it is the step the user can still cancel, and cancelling must leave the
         // server copy untouched too.
         let phAssets = Array(resolver.resolve(localIdentifiers).values)
+        await timelineStore.willDelete(localIdentifiers: localIdentifiers)
         if !phAssets.isEmpty {
             do {
                 try await editor.delete(assets: phAssets)
             } catch let error as NSError
                 where error.domain == PHPhotosErrorDomain
                 && error.code == PHPhotosError.userCancelled.rawValue {
+                await timelineStore.didFinishDeleting(localIdentifiers: localIdentifiers, hiddenRemoteIDs: [])
                 return outcome
             } catch is CancellationError {
+                await timelineStore.didFinishDeleting(localIdentifiers: localIdentifiers, hiddenRemoteIDs: [])
                 return outcome
             } catch {
                 for id in attempted { outcome.failures.append((id, error)) }
+                await timelineStore.didFinishDeleting(localIdentifiers: localIdentifiers, hiddenRemoteIDs: [])
                 return outcome
             }
         }
 
         // Then the server copy (D11): Immich moves it to its own trash, so this is recoverable.
+        // Offline, it is hidden now and deleted once the server can be reached.
         var remoteFailed = false
         if !immichIDs.isEmpty, let remoteLibrary {
             do {
@@ -374,6 +379,9 @@ actor PhotoActionService {
                 for id in remoteOnly + both { outcome.failures.append((id, error)) }
             }
         }
+
+        await timelineStore.didFinishDeleting(localIdentifiers: localIdentifiers,
+                                              hiddenRemoteIDs: remoteFailed ? [] : immichIDs)
 
         if remoteFailed {
             outcome.succeeded = localOnly
