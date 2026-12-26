@@ -1564,6 +1564,9 @@ From a full review of the app. Each was reproduced in a test or traced in the co
 - **A second rotation in the viewer failed with "no longer available".** Rotating a server-only
   photo gives it a new id, but the viewer kept the old one. Old ids now resolve to the current
   asset, and the viewer adopts the new one.
+- **One photo the server no longer had made a whole delete fail**, after the local copies were
+  gone: Immich refuses a batch that names an unknown asset. The batch is now split until only
+  the unknown ones are left out.
 
 ### Live Photos (2026-12-22)
 

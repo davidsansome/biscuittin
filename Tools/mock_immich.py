@@ -818,10 +818,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(401, {"message": "Authentication required"})
         body = json.loads(raw or b"{}")
         now = iso_z(datetime.now(timezone.utc))
-        for asset_id in body.get("ids", []):
+        # All or nothing, like the real server.
+        ids = dict.fromkeys(body.get("ids", []))
+        if any(find_asset(asset_id) is None for asset_id in ids):
+            return self._send(400, {"message": "Not found or no asset.delete access"})
+        for asset_id in ids:
             asset = find_asset(asset_id)
-            if asset is None:
-                continue
             if body.get("force"):
                 UPLOADED_ASSETS.pop(asset_id, None)
                 ASSETS[:] = [a for a in ASSETS if a["id"] != asset_id]

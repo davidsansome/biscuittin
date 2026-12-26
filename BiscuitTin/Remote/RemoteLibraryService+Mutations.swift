@@ -252,7 +252,7 @@ extension RemoteLibraryService {
             try await client.updateCaptureDate(id: newID, to: capture.instant,
                                                offsetSeconds: capture.offsetSeconds)
             // Only trash the original once the replacement is safely stored.
-            try await client.deleteAssets(ids: [oldID])
+            try await trashOnServer([oldID], client: client)
         }
         try await repointAfterReplacement(oldID: oldID, newID: newID, newChecksumHex: newChecksumHex, settling: edit,
                                           record: record, localIdentifier: localIdentifier,
@@ -460,7 +460,7 @@ extension RemoteLibraryService {
     func deleteRemote(ids: [String]) async throws {
         guard !ids.isEmpty else { return }
         let client = try makeClient()
-        try await client.deleteAssets(ids: ids)
+        try await trashOnServer(ids, client: client)
 
         let writer = try database.writer()
         try await writer.write { db in
