@@ -1558,6 +1558,9 @@ From a full review of the app. Each was reproduced in a test or traced in the co
 - **Two quick rotations of a server-only photo lost one.** Both started from the same original.
   They now take turns, and `replaced_assets` records which asset stands in for which, so the
   second starts from the first one's result.
+- **A queued rotation could bring an old version back.** Left in the queue while a later rotation
+  succeeded, it was then applied to the replaced asset. An edit now first takes in whatever is
+  queued for the photo, including a replacement that was uploaded but never finished.
 
 ### Live Photos (2026-12-22)
 

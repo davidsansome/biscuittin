@@ -27,10 +27,32 @@ extension RemoteLibraryService {
                                 uploadedChecksum: String? = nil) async throws {
         // Only a remote-only edit needs to remember the operation — a local-backed one is
         // state-based and re-reads PhotoKit fresh at retry time (see PendingEditRecord).
-        let payload = localIdentifier == nil ? RotationPayload(clockwise: clockwise).jsonString : nil
+        guard localIdentifier != nil else {
+            return try await queueRotation(immichID: immichID, mediaKind: mediaKind,
+                                           quarterTurns: uploadedID == nil ? (clockwise ? 1 : 3) : 0,
+                                           uploadedID: uploadedID, uploadedChecksum: uploadedChecksum)
+        }
         try await upsertPendingEdit(localIdentifier: localIdentifier, immichID: immichID,
-                                    editType: .rotation, mediaKind: mediaKind, payload: payload,
+                                    editType: .rotation, mediaKind: mediaKind, payload: nil,
                                     uploadedID: uploadedID, uploadedChecksum: uploadedChecksum)
+    }
+
+    /// Queues turns of a server-only photo, to be added to any it is already owed, or the rest of
+    /// a replacement that includes them all.
+    func queueRotation(immichID: String, mediaKind: MediaKind, quarterTurns: Int,
+                       uploadedID: String? = nil, uploadedChecksum: String? = nil) async throws {
+        let turns = RotationPayload(quarterTurns: quarterTurns)
+        guard turns.quarterTurns != 0 || uploadedID != nil else { return }
+        try await upsertPendingEdit(localIdentifier: nil, immichID: immichID, editType: .rotation, mediaKind: mediaKind,
+                                    payload: uploadedID == nil ? turns.jsonString : nil,
+                                    uploadedID: uploadedID, uploadedChecksum: uploadedChecksum)
+    }
+
+    func queuedEdit(immichID: String) async throws -> PendingEditRecord? {
+        try await database.writer().read { db in
+            try PendingEditRecord.filter(sql: "immich_id = ? AND local_identifier IS NULL",
+                                         arguments: [immichID]).fetchOne(db)
+        }
     }
 
     /// Queues a push of the local rendition: for an edit whose push failed, or for an asset whose
@@ -54,6 +76,9 @@ extension RemoteLibraryService {
         let writer = try database.writer()
         let now = Date().timeIntervalSince1970
         try await writer.write { db in
+            // A server-only photo may have been replaced by another edit since the caller looked.
+            let isTurn = localIdentifier == nil && uploadedID == nil
+            let immichID = isTurn ? try Self.currentID(for: immichID, in: db) : immichID
             try PendingEditRecord.upsert(db, localIdentifier: localIdentifier, immichID: immichID,
                                          editType: editType, mediaKind: mediaKind, payload: payload,
                                          uploadedID: uploadedID, uploadedChecksum: uploadedChecksum,
@@ -115,17 +140,15 @@ extension RemoteLibraryService {
     private func reconcileRotation(_ edit: PendingEditRecord) async throws {
         if let localIdentifier = edit.localIdentifier {
             try await pushLocalRendition(localIdentifier: localIdentifier)
-        } else if edit.uploadedID != nil {
-            try await finishUploadedReplacement(of: edit)
         } else {
-            guard let payloadString = edit.payload, let payload = RotationPayload(jsonString: payloadString) else {
+            guard edit.uploadedID != nil || edit.payload.flatMap(RotationPayload.init(jsonString:)) != nil else {
                 throw RotationError.assetUnavailable
             }
-            guard payload.quarterTurns != 0 else { return }
             guard let rotator = registry.rotator(for: edit.mediaKind) else {
                 throw RotationError.unsupportedMediaKind(edit.mediaKind)
             }
-            try await rotateRemote(immichID: edit.immichID, quarterTurns: payload.quarterTurns, rotator: rotator)
+            // No turns of its own: the queued ones are read, applied and cleared under the lock.
+            try await rotateRemote(immichID: edit.immichID, quarterTurns: 0, rotator: rotator)
         }
     }
 
@@ -148,11 +171,11 @@ extension RemoteLibraryService {
         // No local identifier: these bytes may no longer be the local photo's, so
         // backup_state is left for a push to settle.
         try await finishReplacement(oldID: edit.immichID, newID: newID, newChecksumHex: checksum,
+                                    settling: edit,
                                     isDuplicate: true, capture: capture, record: record,
                                     localIdentifier: nil, localModifiedAt: nil,
                                     width: nil, height: nil,
                                     livePhotoVideoID: try await client.assetInfo(id: newID).livePhotoVideoId)
-        try await clearUploadedReplacement(id: edit.id)
     }
 
     /// State-based reconciliation: replaces the server copy with whatever PhotoKit currently
@@ -248,13 +271,30 @@ extension RemoteLibraryService {
         }
     }
 
-    private func clearUploadedReplacement(id: Int64?) async throws {
-        guard let id else { return }
-        let writer = try database.writer()
-        try await writer.write { db in
-            try db.execute(sql: "UPDATE pending_edits SET uploaded_id = NULL, uploaded_checksum = NULL WHERE id = ?",
-                           arguments: [id])
+    /// Takes what a replacement has done out of the queue. Part of recording the replacement, so
+    /// that neither a crash nor another edit can come between the two.
+    static func settleQueuedEdit(_ db: Database, _ edit: PendingEditRecord, newID: String) throws {
+        guard let id = edit.id, var row = try PendingEditRecord.fetchOne(db, key: id) else { return }
+        guard edit.uploadedID != nil else {
+            // The replacement holds all of it, unless it has been queued again since.
+            if row.updatedAt == edit.updatedAt { try row.delete(db) }
+            return
         }
+        // Turns asked for after the upload are still owed, now to the replacement. That can be
+        // an asset with a queue of its own, if the server had these bytes already.
+        if row.localIdentifier == nil {
+            let turns = row.quarterTurns
+            try row.delete(db)
+            guard turns != 0 else { return }
+            try PendingEditRecord.upsert(db, localIdentifier: nil, immichID: newID, editType: row.editType,
+                                         mediaKind: row.mediaKind, payload: RotationPayload(quarterTurns: turns).jsonString,
+                                         uploadedID: nil, uploadedChecksum: nil, now: Date().timeIntervalSince1970)
+            return
+        }
+        row.immichID = newID
+        row.uploadedID = nil
+        row.uploadedChecksum = nil
+        try row.update(db)
     }
 
     private func bumpPendingEditFailure(id: Int64?, error: String) async throws {

@@ -93,6 +93,9 @@ struct PendingEditRecord: Codable, FetchableRecord, PersistableRecord, Equatable
         self.uploadedChecksum = uploadedChecksum
     }
 
+    /// Clockwise turns still to apply. With `uploadedID` set they are on top of that replacement.
+    var quarterTurns: Int { payload.flatMap(RotationPayload.init(jsonString:))?.quarterTurns ?? 0 }
+
     mutating func didInsert(_ inserted: InsertionSuccess) {
         id = inserted.rowID
     }
@@ -124,18 +127,14 @@ struct PendingEditRecord: Codable, FetchableRecord, PersistableRecord, Equatable
         if var row = existing {
             if localIdentifier == nil,
                editType == .rotation,
-               row.uploadedID == nil,
                uploadedID == nil,
-               let existingPayloadString = row.payload,
-               let existingPayload = RotationPayload(jsonString: existingPayloadString),
-               let incomingPayloadString = payload,
-               let incomingPayload = RotationPayload(jsonString: incomingPayloadString) {
-                let combined = existingPayload.composed(with: incomingPayload)
-                if combined.quarterTurns == 0 {
+               let incoming = payload.flatMap(RotationPayload.init(jsonString:)) {
+                let combined = RotationPayload(quarterTurns: row.quarterTurns + incoming.quarterTurns)
+                if combined.quarterTurns == 0, row.uploadedID == nil {
                     try row.delete(db)
                     return
                 }
-                row.payload = combined.jsonString
+                row.payload = combined.quarterTurns == 0 ? nil : combined.jsonString
             } else {
                 row.payload = payload
             }
@@ -181,10 +180,6 @@ struct RotationPayload: Codable, Equatable {
 
     init(quarterTurns: Int) {
         self.quarterTurns = ((quarterTurns % 4) + 4) % 4
-    }
-
-    func composed(with other: RotationPayload) -> RotationPayload {
-        RotationPayload(quarterTurns: quarterTurns + other.quarterTurns)
     }
 
     private enum CodingKeys: String, CodingKey {

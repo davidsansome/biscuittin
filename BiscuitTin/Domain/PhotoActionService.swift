@@ -239,13 +239,11 @@ actor PhotoActionService {
                 rotatedSomething = true
             } catch {
                 let incomplete = error as? ReplacementIncomplete
-                // An upload that landed has been recorded already.
-                if rotatedLocally || incomplete == nil {
-                    try? await remoteLibrary.enqueuePendingRotation(
-                        localIdentifier: rotatedLocally ? asset.localIdentifier : nil,
-                        immichID: incomplete?.oldID ?? immichID,
-                        mediaKind: asset.stub.kind,
-                        clockwise: clockwise)
+                // `rotateRemote` queues its own failures, and a push whose upload landed has too.
+                if rotatedLocally, incomplete == nil, let localIdentifier = asset.localIdentifier {
+                    try? await remoteLibrary.enqueueLocalReconcile(localIdentifier: localIdentifier,
+                                                                   immichID: immichID,
+                                                                   mediaKind: asset.stub.kind)
                 }
                 let underlying = incomplete?.underlying ?? error
                 if rotatedLocally {

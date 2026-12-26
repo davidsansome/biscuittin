@@ -34,15 +34,16 @@ extension RemoteLibraryService {
                 // Replaced while waiting: whoever wants the replacement waits under its id.
                 guard try await self.currentID(for: locked) == locked else { return false }
                 do {
-                    try await self.rotateRemoteLocked(immichID: locked, quarterTurns: quarterTurns, rotator: rotator)
-                } catch let error as ReplacementIncomplete {
-                    // Recorded before the next rotation may start.
-                    try await self.enqueuePendingRotation(localIdentifier: nil, immichID: error.oldID,
-                                                          mediaKind: rotator.supportedKind, clockwise: quarterTurns != 3,
-                                                          uploadedID: error.newID, uploadedChecksum: error.newChecksumHex)
+                    return try await self.rotateRemoteLocked(immichID: locked, quarterTurns: quarterTurns, rotator: rotator)
+                } catch {
+                    // Recorded before the next rotation may start. An upload that landed holds
+                    // these turns and any queued before them.
+                    let landed = error as? ReplacementIncomplete
+                    try await self.queueRotation(immichID: landed?.oldID ?? locked, mediaKind: rotator.supportedKind,
+                                                 quarterTurns: landed == nil ? quarterTurns : 0,
+                                                 uploadedID: landed?.newID, uploadedChecksum: landed?.newChecksumHex)
                     throw error
                 }
-                return true
             }
             if done { return }
             id = try currentID(for: id)
@@ -68,10 +69,21 @@ extension RemoteLibraryService {
                        arguments: [oldID, newID])
     }
 
-    private func rotateRemoteLocked(immichID: String, quarterTurns: Int, rotator: any AssetRotator) async throws {
+    /// Returns false when the photo's current asset has changed and there may be more to do.
+    private func rotateRemoteLocked(immichID: String, quarterTurns: Int, rotator: any AssetRotator) async throws -> Bool {
         try Task.checkCancellation()
-        let turns = ((quarterTurns % 4) + 4) % 4
-        guard turns != 0 else { return }
+        // Turns queued by an earlier failure go first, or together with this one. Left in the
+        // queue they would later be applied to the asset this replaces, bringing it back.
+        let queued = try await queuedEdit(immichID: immichID)
+        if let queued, queued.uploadedID != nil, queued.uploadedChecksum != nil {
+            try await finishUploadedReplacement(of: queued)
+            return false   // to go on with the replacement, under its own lock
+        }
+        let turns = (((quarterTurns + (queued?.quarterTurns ?? 0)) % 4) + 4) % 4
+        guard turns != 0 else {
+            try await clearPendingEdit(queued)
+            return true
+        }
 
         let client = try makeClient()
         let record = try await remoteRecord(for: immichID, client: client)
@@ -95,9 +107,10 @@ extension RemoteLibraryService {
         }
         defer { if case let .file(url, _) = motion { try? FileManager.default.removeItem(at: url) } }
 
-        try await replaceRemoteFile(oldID: immichID, fileURL: rotated, exportedFilename: filename,
+        try await replaceRemoteFile(oldID: immichID, settling: queued, fileURL: rotated, exportedFilename: filename,
                                     record: record, localIdentifier: nil, localModifiedAt: nil,
                                     width: nil, height: nil, swapDimensions: turns != 2, motion: motion)
+        return true
     }
 
     private static func rotate(_ fileURL: URL, turns: Int, rotator: any AssetRotator) async throws -> URL {
@@ -152,7 +165,7 @@ extension RemoteLibraryService {
     /// A replacement is a new asset, so it is a Live Photo only if it is given a video. That is
     /// uploaded first, letting the new still arrive already paired: the old still, and the only
     /// link to its video, are trashed straight after.
-    func replaceRemoteFile(oldID: String, fileURL: URL, exportedFilename: String,
+    func replaceRemoteFile(oldID: String, settling edit: PendingEditRecord? = nil, fileURL: URL, exportedFilename: String,
                            record: RemoteAssetRecord, localIdentifier: String?,
                            localModifiedAt: Date?, width: Int?, height: Int?,
                            swapDimensions: Bool = true,
@@ -186,7 +199,7 @@ extension RemoteLibraryService {
                 try await client.linkLivePhoto(stillID: upload.id, motionID: motionID)
             }
             try await finishReplacement(oldID: oldID, newID: upload.id,
-                                        newChecksumHex: upload.checksumHex,
+                                        newChecksumHex: upload.checksumHex, settling: edit,
                                         isDuplicate: upload.isDuplicate, capture: capture,
                                         record: record, localIdentifier: localIdentifier,
                                         localModifiedAt: localModifiedAt, width: width, height: height,
@@ -200,7 +213,10 @@ extension RemoteLibraryService {
 
     /// Everything after the upload. Also what a retry calls when a pending edit remembers an
     /// upload whose replacement never finished.
+    ///
+    /// `edit` is the queued edit this completes, if any.
     func finishReplacement(oldID: String, newID: String, newChecksumHex: String,
+                           settling edit: PendingEditRecord? = nil,
                            isDuplicate: Bool, capture: (instant: Date, offsetSeconds: Int),
                            record: RemoteAssetRecord, localIdentifier: String?,
                            localModifiedAt: Date?, width: Int?, height: Int?,
@@ -220,7 +236,7 @@ extension RemoteLibraryService {
             // Only trash the original once the replacement is safely stored.
             try await client.deleteAssets(ids: [oldID])
         }
-        try await repointAfterReplacement(oldID: oldID, newID: newID, newChecksumHex: newChecksumHex,
+        try await repointAfterReplacement(oldID: oldID, newID: newID, newChecksumHex: newChecksumHex, settling: edit,
                                           record: record, localIdentifier: localIdentifier,
                                           localModifiedAt: localModifiedAt, width: width, height: height,
                                           swapDimensions: swapDimensions, livePhotoVideoID: livePhotoVideoID)
@@ -331,6 +347,7 @@ extension RemoteLibraryService {
     /// dimensions when known; omitting them swaps the old ones for a 90° replacement (when
     /// `newID != oldID` and `swapDimensions` is true).
     private func repointAfterReplacement(oldID: String, newID: String, newChecksumHex: String,
+                                         settling edit: PendingEditRecord?,
                                          record: RemoteAssetRecord, localIdentifier: String?,
                                          localModifiedAt: Date?, width: Int?, height: Int?,
                                          swapDimensions: Bool, livePhotoVideoID: String?) async throws {
@@ -367,6 +384,8 @@ extension RemoteLibraryService {
                 try db.execute(sql: "DELETE FROM remote_assets WHERE immich_id = ?", arguments: [oldID])
                 try Self.recordReplacement(db, oldID: oldID, newID: newID)
             }
+
+            if let edit { try Self.settleQueuedEdit(db, edit, newID: newID) }
 
             try db.execute(sql: "UPDATE facet_links SET immich_id = NULL WHERE immich_id IN (?, ?)",
                            arguments: [oldID, newID])

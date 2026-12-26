@@ -274,6 +274,8 @@ final class AppDatabase: @unchecked Sendable {
                 t.primaryKey("old_id", .text)
                 t.column("new_id", .text).notNull().indexed()
             }
+            // Used to name the turns the upload already holds, now those to apply after it.
+            try db.execute(sql: "UPDATE pending_edits SET payload = NULL WHERE uploaded_id IS NOT NULL")
         }
 
         return migrator
