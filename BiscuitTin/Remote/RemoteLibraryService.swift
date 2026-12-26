@@ -98,7 +98,8 @@ actor RemoteLibraryService {
     /// Local photos whose current rendition is being pushed, with how many pushes are running.
     /// Such an edit is in no table until its push fails.
     var activePushes: [String: Int] = [:]
-    /// Held while a photo's server copy is being replaced, keyed by its local identifier.
+    /// Held while a photo's server copy is being replaced, keyed by its local identifier, or by
+    /// its Immich id when it is only on the server.
     let photoLock = KeyedLock()
     private var activeSyncTask: Task<Void, Error>?
     /// Incremented on every cache wipe or account switch so an in-flight sync from a previous
@@ -865,6 +866,7 @@ actor RemoteLibraryService {
                              BackupStateRecord.State.uploading.rawValue,
                              BackupStateRecord.State.failed.rawValue])
         try db.execute(sql: "DELETE FROM motion_replacements")
+        try db.execute(sql: "DELETE FROM replaced_assets")
         try MotionQueue.requeue(db)
     }
 

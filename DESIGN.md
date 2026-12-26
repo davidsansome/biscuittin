@@ -1555,6 +1555,9 @@ From a full review of the app. Each was reproduced in a test or traced in the co
   this-device-only, including one stored by an earlier version. A restored phone signs in again.
 - **Editing a photo again during its first push left two copies on the server.** Both pushes
   replaced the same old asset. Pushes of one photo now take turns (`KeyedLock`).
+- **Two quick rotations of a server-only photo lost one.** Both started from the same original.
+  They now take turns, and `replaced_assets` records which asset stands in for which, so the
+  second starts from the first one's result.
 
 ### Live Photos (2026-12-22)
 

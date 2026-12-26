@@ -239,14 +239,14 @@ actor PhotoActionService {
                 rotatedSomething = true
             } catch {
                 let incomplete = error as? ReplacementIncomplete
-                try? await remoteLibrary.enqueuePendingRotation(
-                    localIdentifier: rotatedLocally ? asset.localIdentifier : nil,
-                    immichID: incomplete?.oldID ?? immichID,
-                    mediaKind: asset.stub.kind,
-                    clockwise: clockwise,
-                    // A push records this itself.
-                    uploadedID: rotatedLocally ? nil : incomplete?.newID,
-                    uploadedChecksum: rotatedLocally ? nil : incomplete?.newChecksumHex)
+                // An upload that landed has been recorded already.
+                if rotatedLocally || incomplete == nil {
+                    try? await remoteLibrary.enqueuePendingRotation(
+                        localIdentifier: rotatedLocally ? asset.localIdentifier : nil,
+                        immichID: incomplete?.oldID ?? immichID,
+                        mediaKind: asset.stub.kind,
+                        clockwise: clockwise)
+                }
                 let underlying = incomplete?.underlying ?? error
                 if rotatedLocally {
                     throw PartialRotationError.serverCopyNotRotated(underlying: underlying)

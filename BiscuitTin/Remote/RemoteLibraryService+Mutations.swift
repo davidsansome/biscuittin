@@ -23,7 +23,53 @@ extension RemoteLibraryService {
     }
 
     /// Applies `quarterTurns` (normalized mod 4) clockwise 90° turns to a remote-only asset.
+    ///
+    /// Rotations of one photo take turns, each starting from the result of the one before. Two
+    /// at once would both start from the same original, and one would be lost.
     func rotateRemote(immichID: String, quarterTurns: Int, rotator: any AssetRotator) async throws {
+        var id = try currentID(for: immichID)
+        while true {
+            let locked = id
+            let done = try await photoLock.withLock(locked) {
+                // Replaced while waiting: whoever wants the replacement waits under its id.
+                guard try await self.currentID(for: locked) == locked else { return false }
+                do {
+                    try await self.rotateRemoteLocked(immichID: locked, quarterTurns: quarterTurns, rotator: rotator)
+                } catch let error as ReplacementIncomplete {
+                    // Recorded before the next rotation may start.
+                    try await self.enqueuePendingRotation(localIdentifier: nil, immichID: error.oldID,
+                                                          mediaKind: rotator.supportedKind, clockwise: quarterTurns != 3,
+                                                          uploadedID: error.newID, uploadedChecksum: error.newChecksumHex)
+                    throw error
+                }
+                return true
+            }
+            if done { return }
+            id = try currentID(for: id)
+        }
+    }
+
+    /// The asset now standing in for `immichID`, which is itself unless an edit replaced it.
+    func currentID(for immichID: String) throws -> String {
+        try database.writer().read { db in try Self.currentID(for: immichID, in: db) }
+    }
+
+    static func currentID(for immichID: String, in db: Database) throws -> String {
+        try String.fetchOne(db, sql: "SELECT new_id FROM replaced_assets WHERE old_id = ?",
+                            arguments: [immichID]) ?? immichID
+    }
+
+    /// Every entry points at the newest asset, so a lookup never has to follow a chain.
+    private static func recordReplacement(_ db: Database, oldID: String, newID: String) throws {
+        // The bytes can come back to an asset that was itself replaced earlier.
+        try db.execute(sql: "DELETE FROM replaced_assets WHERE old_id = ?", arguments: [newID])
+        try db.execute(sql: "UPDATE replaced_assets SET new_id = ? WHERE new_id = ?", arguments: [newID, oldID])
+        try db.execute(sql: "INSERT OR REPLACE INTO replaced_assets (old_id, new_id) VALUES (?, ?)",
+                       arguments: [oldID, newID])
+    }
+
+    private func rotateRemoteLocked(immichID: String, quarterTurns: Int, rotator: any AssetRotator) async throws {
+        try Task.checkCancellation()
         let turns = ((quarterTurns % 4) + 4) % 4
         guard turns != 0 else { return }
 
@@ -319,6 +365,7 @@ extension RemoteLibraryService {
             try replaced.save(db)
             if newID != oldID {
                 try db.execute(sql: "DELETE FROM remote_assets WHERE immich_id = ?", arguments: [oldID])
+                try Self.recordReplacement(db, oldID: oldID, newID: newID)
             }
 
             try db.execute(sql: "UPDATE facet_links SET immich_id = NULL WHERE immich_id IN (?, ?)",

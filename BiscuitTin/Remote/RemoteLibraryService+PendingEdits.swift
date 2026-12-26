@@ -92,11 +92,6 @@ extension RemoteLibraryService {
             } catch {
                 var underlying = error
                 if let incomplete = error as? ReplacementIncomplete {
-                    // A push has recorded its own already.
-                    if edit.localIdentifier == nil {
-                        try? await recordUploadedReplacement(id: edit.id, newID: incomplete.newID,
-                                                             checksumHex: incomplete.newChecksumHex)
-                    }
                     underlying = incomplete.underlying
                 }
                 switch RetryPolicy.kind(of: underlying) {
@@ -250,15 +245,6 @@ extension RemoteLibraryService {
         try await database.writer().write { db in
             try db.execute(sql: "DELETE FROM pending_edits WHERE id = ? AND updated_at = ?",
                            arguments: [edit.id, edit.updatedAt])
-        }
-    }
-
-    private func recordUploadedReplacement(id: Int64?, newID: String, checksumHex: String) async throws {
-        guard let id else { return }
-        let writer = try database.writer()
-        try await writer.write { db in
-            try db.execute(sql: "UPDATE pending_edits SET uploaded_id = ?, uploaded_checksum = ? WHERE id = ?",
-                           arguments: [newID, checksumHex, id])
         }
     }
 

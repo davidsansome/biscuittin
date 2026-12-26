@@ -267,6 +267,15 @@ final class AppDatabase: @unchecked Sendable {
             }
         }
 
+        migrator.registerMigration("v9-replaced-assets") { db in
+            // Which server asset an edit put in another's place. Screens and queued edits can
+            // still hold the old id.
+            try db.create(table: "replaced_assets") { t in
+                t.primaryKey("old_id", .text)
+                t.column("new_id", .text).notNull().indexed()
+            }
+        }
+
         return migrator
     }
 }
