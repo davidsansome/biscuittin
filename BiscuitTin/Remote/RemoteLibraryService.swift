@@ -360,6 +360,7 @@ actor RemoteLibraryService {
                              generation: UInt64,
                              credential: ImmichCredential?) async throws -> SyncTotals {
         var totals = SyncTotals(isReplay: reset)
+        let startedAt = Date()
         var replay = reset ? ReplaySweep() : nil
         var chunk = SyncBatch()
         var received = SyncProgress()
@@ -393,7 +394,8 @@ actor RemoteLibraryService {
                     if chunk.lineCount >= maxLinesPerCommit
                         || ContinuousClock.now - lastCommit >= Self.commitInterval {
                         try await commit(chunk, replay: &replay, isLast: false, client: client,
-                                         isSignedIn: isSignedIn, generation: generation, totals: &totals)
+                                         isSignedIn: isSignedIn, generation: generation, startedAt: startedAt,
+                                         totals: &totals)
                         chunk = SyncBatch()
                         lastCommit = .now
                     }
@@ -401,7 +403,8 @@ actor RemoteLibraryService {
                 progress?(received)
             }
             try await commit(chunk, replay: &replay, isLast: true, client: client,
-                             isSignedIn: isSignedIn, generation: generation, totals: &totals)
+                             isSignedIn: isSignedIn, generation: generation, startedAt: startedAt,
+                                         totals: &totals)
         } catch ImmichError.unauthorized {
             if generation == sessionGeneration {
                 session.markExpired(ifCredentialMatches: credential)
@@ -415,7 +418,7 @@ actor RemoteLibraryService {
     /// after the write means an interrupted sync resumes from the last chunk that was stored.
     private func commit(_ chunk: SyncBatch, replay: inout ReplaySweep?, isLast: Bool,
                         client: ImmichClient, isSignedIn: () -> Bool, generation: UInt64,
-                        totals: inout SyncTotals) async throws {
+                        startedAt: Date, totals: inout SyncTotals) async throws {
         let sweeps = isLast && replay != nil
         guard chunk.lineCount > 0 || sweeps else { return }
         replay?.record(chunk)
@@ -424,11 +427,9 @@ actor RemoteLibraryService {
         // `sessionGeneration`; applying this afterwards would cross-contaminate accounts.
         guard generation == sessionGeneration, isSignedIn() else { throw CancellationError() }
         var acks = chunk.acks
-        let deferredPartnerShares = try apply(chunk, isReplay: replay != nil, sweeping: sweeps ? replay : nil)
-        if deferredPartnerShares {
-            acks.taintCheckpoint("PartnerV1")
-            acks.taintCheckpoint("PartnerDeleteV1")
-        }
+        let withheld = try apply(chunk, isReplay: replay != nil, sweeping: sweeps ? replay : nil,
+                                 startedAt: startedAt)
+        for checkpoint in withheld { acks.taintCheckpoint(checkpoint) }
         totals.add(chunk)
 
         if sweeps || !chunk.partners.isEmpty {
@@ -459,8 +460,10 @@ actor RemoteLibraryService {
     ///     until its sweep commits.
     ///   - sweep: set on a replay's last chunk; everything it never mentioned is removed in the
     ///     same transaction.
-    /// - Returns: `true` if partner shares were deferred because `auth_user_id` is still unknown.
-    private func apply(_ batch: SyncBatch, isReplay: Bool, sweeping sweep: ReplaySweep?) throws -> Bool {
+    ///   - startedAt: when the sync was asked for.
+    /// - Returns: the checkpoints not to acknowledge, so that the server sends their lines again.
+    private func apply(_ batch: SyncBatch, isReplay: Bool, sweeping sweep: ReplaySweep?,
+                       startedAt: Date) throws -> Set<String> {
         let writer = try database.writer()
         let encoder = JSONEncoder()
 
@@ -470,6 +473,9 @@ actor RemoteLibraryService {
             }
             let deferredPartnerShares = try PartnerStore.apply(batch.partners, in: db, encoder: encoder)
             var releasedLink = false
+            var withheld = Set<String>()
+            let deletions = try Row.fetchAll(db, sql: "SELECT immich_id, confirmed_at FROM deleted_assets")
+                .reduce(into: [String: Double?]()) { $0.updateValue($1["confirmed_at"] as Double?, forKey: $1["immich_id"]) }
             for (id, asset) in batch.upserts {
                 guard asset.visibility == .timeline else {
                     // Matches the old `isVisible: true` search filter (D9): archived, hidden and
@@ -486,6 +492,17 @@ actor RemoteLibraryService {
                     ?? RemoteAssetRecord(placeholderID: id)
                 record.apply(asset)
                 if let exif = batch.exifs[id] { record.apply(exif, encoder: encoder) }
+                // Live, but deleted here. An answer from before the server accepted that is out of
+                // date, and the asset stays hidden. After it, the asset was restored on the server.
+                if !record.isTrashed, let deletion = deletions[id] {
+                    if let confirmedAt = deletion, confirmedAt < startedAt.timeIntervalSince1970 {
+                        try Self.forgetDeletion(db, of: id)
+                    } else {
+                        // Asked for again next time, in case it was restored just now.
+                        if deletion != nil { withheld.formUnion(["AssetV2", "AssetExifV1"]) }
+                        continue
+                    }
+                }
                 try record.save(db)
 
                 if record.isTrashed {
@@ -541,7 +558,8 @@ actor RemoteLibraryService {
                 try Self.removeUnmentioned(by: sweep, in: db)
                 try db.execute(sql: "DELETE FROM kv WHERE key = ?", arguments: [Cursor.unfinishedReplay])
             }
-            return deferredPartnerShares
+            if deferredPartnerShares { withheld.formUnion(["PartnerV1", "PartnerDeleteV1"]) }
+            return withheld
         }
     }
 

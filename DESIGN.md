@@ -1571,6 +1571,9 @@ From a full review of the app. Each was reproduced in a test or traced in the co
   place in the grid as a blank tile, and stayed. Deletes are now stored in `deleted_assets`,
   hidden at once, and sent when the server can be reached. §13 used to rule out an offline
   queue for this.
+- **A sync already under way when a photo was deleted showed it again**, because its answer was
+  from before the delete. Such an asset now stays hidden until a sync that began later says
+  otherwise, which is also how one restored on the server comes back.
 
 ### Live Photos (2026-12-22)
 
