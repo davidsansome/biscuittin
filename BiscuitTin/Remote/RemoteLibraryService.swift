@@ -947,12 +947,19 @@ actor RemoteLibraryService {
     private static func wipe(_ db: Database) throws {
         try clearServerAssets(db)
         try db.execute(sql: "DELETE FROM kv")
+        // The queue goes, but not the knowledge that these photos changed after their upload. If
+        // the same account comes back, the old bytes' checksum matches the server's copy, and the
+        // next library scan then finds the edit by this date and queues it again.
+        try db.execute(sql: """
+            UPDATE backup_state SET modified_at = ?
+            WHERE local_identifier IN (SELECT local_identifier FROM pending_edits WHERE local_identifier IS NOT NULL)
+            """, arguments: [Date.distantPast.timeIntervalSince1970])
         try db.execute(sql: "DELETE FROM pending_edits")
         // Uploaded to a server this cache no longer describes. Pending re-checks each against
         // whichever server comes next, which skips the ones it already has.
         try db.execute(sql: """
             UPDATE backup_state
-            SET state = ?, retry_count = 0, last_error = NULL, next_attempt_at = 0, modified_at = NULL
+            SET state = ?, retry_count = 0, last_error = NULL, next_attempt_at = 0
             WHERE state IN (?, ?, ?, ?)
             """, arguments: [BackupStateRecord.State.pending.rawValue,
                              BackupStateRecord.State.deduped.rawValue,

@@ -24,6 +24,36 @@ final class BackupScopeRechoiceTests: XCTestCase {
     }
 }
 
+final class EditsAcrossSignOutTests: XCTestCase {
+    func testAnEditQueuedAtSignOutIsQueuedAgainAfterSigningBackIn() async throws {
+        let fixture = try RemoteFixture()
+        defer { fixture.tearDown() }
+        let edited = Date(timeIntervalSince1970: 500)
+        for (local, id) in [("Edited", "a"), ("Same", "b")] {
+            try await fixture.seed(id, checksum: "sha-\(id)", local: local)
+            // As the scan leaves it: the date is already the edit's, and the edit is in the queue.
+            try await fixture.database.writer().write { db in
+                try db.execute(sql: "UPDATE backup_state SET modified_at = 500 WHERE local_identifier = ?", arguments: [local])
+            }
+        }
+        try await fixture.service.enqueueLocalReconcile(localIdentifier: "Edited", immichID: "a", mediaKind: .image)
+        try await fixture.service.wipeCache()
+
+        let rows = ["Edited", "Same"].map {
+            BackupQueue.LibraryRow(identifier: $0, created: edited, modified: edited, kind: .image)
+        }
+        let found = try await fixture.database.writer().write { db in
+            // Signed in again: both match what the server has.
+            for (local, id) in [("Edited", "a"), ("Same", "b")] {
+                try db.execute(sql: "UPDATE backup_state SET state = 'uploaded' WHERE local_identifier = ?", arguments: [local])
+                try db.execute(sql: "UPDATE facet_links SET immich_id = ? WHERE local_identifier = ?", arguments: [id, local])
+            }
+            return try BackupQueue.applyLibraryScan(db, rows: rows, anchor: nil, now: Date()).edited
+        }
+        XCTAssertEqual(found, ["Edited"])
+    }
+}
+
 final class SignOutStopsBackupTests: XCTestCase {
     @MainActor
     func testSignOutTurnsBackupOffAndAsksAgainNextTime() async throws { try await check(remove: false) }

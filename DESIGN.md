@@ -1596,6 +1596,9 @@ From a full review of the app. Each was reproduced in a test or traced in the co
 - **An edited photo left its albums, shared links and favorites.** Its replacement is a new asset.
   `PUT /api/assets/copy` now carries them over before the old asset is trashed. An API key needs
   the `asset.copy` permission for this; without it the edit still goes through.
+- **Signing out lost edits still waiting to be sent.** On signing back in, the photo matched the
+  server's old copy and counted as backed up. A wipe now keeps `modified_at`, set to a date long past
+  for a photo with a queued edit, so the next library scan queues the edit again.
 
 ### Live Photos (2026-12-22)
 

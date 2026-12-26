@@ -130,9 +130,9 @@ final class RemotePersistenceFixesTests: XCTestCase {
         XCTAssertEqual(replaced?.height, 400)
     }
 
-    // MARK: - 3. Wipe resets backup_state next_attempt_at and modified_at
+    // MARK: - 3. Wipe resets backup_state next_attempt_at but keeps modified_at
 
-    func testWipeCacheResetsBackupStateNextAttemptAndModifiedAt() async throws {
+    func testWipeCacheResetsBackupStateNextAttemptAndKeepsModifiedAt() async throws {
         let writer = try database.writer()
         try await writer.write { db in
             try db.execute(sql: """
@@ -152,7 +152,7 @@ final class RemotePersistenceFixesTests: XCTestCase {
         XCTAssertEqual(result.state, "pending")
         XCTAssertEqual(result.retryCount, 0)
         XCTAssertEqual(result.nextAttempt, 0)
-        XCTAssertNil(result.modifiedAt)
+        XCTAssertEqual(result.modifiedAt, 999, "it belongs to the checksum, which stays")
     }
 
     // MARK: - 4. ImmichAuthSession stale-401 protection
