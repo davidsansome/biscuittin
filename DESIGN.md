@@ -1513,6 +1513,14 @@ check after every sync links the right one again.
 
 ## 21. Implementation Log
 
+### Sync, data-loss and security fixes (2026-12-26)
+
+From a full review of the app. Each was reproduced in a test or traced in the code first.
+
+- **Free Up Space could delete an edit the server did not have.** It now skips a photo with an
+  edit queued or being sent, or modified since the bytes the server holds were read, and checks
+  again after the confirmation.
+
 ### Live Photos (2026-12-22)
 
 §23 describes the design. The server's behaviour was read from Immich's v3.1.0 and v4.0.1 source.

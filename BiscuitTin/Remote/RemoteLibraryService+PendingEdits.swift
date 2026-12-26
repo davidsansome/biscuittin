@@ -157,6 +157,11 @@ extension RemoteLibraryService {
     /// rotation already produces a new asset id and drops server-side album membership in
     /// favour of staying simple.
     func pushLocalRendition(localIdentifier: String) async throws {
+        activePushes[localIdentifier, default: 0] += 1
+        defer {
+            let left = (activePushes[localIdentifier] ?? 1) - 1
+            activePushes[localIdentifier] = left > 0 ? left : nil
+        }
         // Fetched fresh: the resolver's cached object can predate the edit.
         resolver.invalidate([localIdentifier])
         guard let phAsset = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil).firstObject else {

@@ -91,6 +91,9 @@ actor RemoteLibraryService {
 
     private let clientProvider: (@Sendable () throws -> ImmichClient)?
 
+    /// Local photos whose current rendition is being pushed, with how many pushes are running.
+    /// Such an edit is in no table until its push fails.
+    var activePushes: [String: Int] = [:]
     private var activeSyncTask: Task<Void, Error>?
     /// Incremented on every cache wipe or account switch so an in-flight sync from a previous
     /// session can never commit into or mark `last_synced_at` for a newer session.
@@ -661,21 +664,32 @@ actor RemoteLibraryService {
 
     /// Local identifiers whose server copy is verified present (D18).
     ///
-    /// Requires all three: a checksum link carrying both sides, a `backup_state` of `uploaded`,
-    /// and a matching remote row that is not trashed. Anything less and the local copy might be
-    /// the only one.
-    func locallyDeletableIdentifiers() throws -> [String] {
-        try database.writer().read { db in
-            try String.fetchAll(db, sql: """
-                SELECT l.local_identifier
+    /// Requires all of: a checksum link carrying both sides, a `backup_state` of `uploaded`, a
+    /// matching remote row that is not trashed, and no edit still on its way to the server.
+    /// Anything less and the local copy might be the only one.
+    ///
+    /// Each comes with the modification date of the bytes the server holds. The caller compares
+    /// it with the photo's own, which catches an edit nothing here has heard of yet.
+    func locallyDeletable() throws -> [String: Date] {
+        let pushing = Set(activePushes.keys)
+        return try database.writer().read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT l.local_identifier, b.modified_at
                 FROM facet_links l
                 JOIN backup_state b ON b.local_identifier = l.local_identifier
+                                   AND b.checksum_hex = l.checksum_hex
                 JOIN remote_assets r ON r.immich_id = l.immich_id
                 WHERE l.local_identifier IS NOT NULL
                   AND l.immich_id IS NOT NULL
                   AND b.state = 'uploaded'
+                  AND b.modified_at IS NOT NULL
                   AND r.is_trashed = 0
-                """)
+                  AND NOT EXISTS (SELECT 1 FROM pending_edits e WHERE e.local_identifier = l.local_identifier)
+                """).reduce(into: [:]) { result, row in
+                let identifier: String = row["local_identifier"]
+                guard !pushing.contains(identifier) else { return }
+                result[identifier] = Date(timeIntervalSince1970: row["modified_at"])
+            }
         }
     }
 

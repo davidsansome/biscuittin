@@ -52,6 +52,13 @@ struct FreeUpSpacePlan {
         kind != .livePhoto || hasServerMotion
     }
 
+    /// Whether a photo is still what the server was sent. PhotoKit also moves the modification
+    /// date for changes such as favouriting; those wait for the next library scan to settle them.
+    static func isUnchanged(modified: Date?, sinceBackup backedUp: Date) -> Bool {
+        guard let modified else { return false }
+        return modified <= backedUp.addingTimeInterval(BackupQueue.modificationTolerance)
+    }
+
     var formattedBytes: String {
         AssetMetadata.formattedFileSize(reclaimableBytes)
     }
@@ -386,41 +393,53 @@ actor PhotoActionService {
     /// similar" is never sufficient justification for deleting someone's only copy. The checksum
     /// covers a Live Photo's still alone, so its video is checked for separately.
     func freeUpSpacePlan() async -> FreeUpSpacePlan {
-        guard let remoteLibrary else { return FreeUpSpacePlan() }
-
-        let verified: [String]
-        let withServerMotion: Set<String>
-        do {
-            verified = try await remoteLibrary.locallyDeletableIdentifiers()
-            withServerMotion = try await remoteLibrary.localIdentifiersWithServerMotion()
-        } catch {
-            return FreeUpSpacePlan()
-        }
-        guard !verified.isEmpty else { return FreeUpSpacePlan() }
-
-        let assets = resolver.resolve(verified)
         var plan = FreeUpSpacePlan()
-        for (identifier, asset) in assets
-        where FreeUpSpacePlan.isFullyBackedUp(MediaKind(asset),
-                                              hasServerMotion: withServerMotion.contains(identifier)) {
-            plan.localIdentifiers.append(identifier)
+        for asset in await deletableAssets() {
+            plan.localIdentifiers.append(asset.localIdentifier)
             plan.reclaimableBytes += LocalAssetExporter.estimatedByteCount(for: asset)
         }
         return plan
+    }
+
+    /// - Parameter candidates: limits the search to these photos; nil considers the whole library.
+    private func deletableAssets(among candidates: Set<String>? = nil) async -> [PHAsset] {
+        guard let remoteLibrary else { return [] }
+
+        var verified: [String: Date]
+        let withServerMotion: Set<String>
+        do {
+            verified = try await remoteLibrary.locallyDeletable()
+            withServerMotion = try await remoteLibrary.localIdentifiersWithServerMotion()
+        } catch {
+            return []
+        }
+        if let candidates { verified = verified.filter { candidates.contains($0.key) } }
+        guard !verified.isEmpty else { return [] }
+
+        // Not the resolver, whose cached `PHAsset` can predate an edit.
+        let assets = PHAsset.fetchAssets(withLocalIdentifiers: Array(verified.keys), options: nil)
+        return (0..<assets.count).map(assets.object(at:)).filter { asset in
+            let identifier = asset.localIdentifier
+            return FreeUpSpacePlan.isFullyBackedUp(MediaKind(asset),
+                                                   hasServerMotion: withServerMotion.contains(identifier))
+                && FreeUpSpacePlan.isUnchanged(modified: asset.modificationDate,
+                                               sinceBackup: verified[identifier] ?? .distantPast)
+        }
     }
 
     /// Deletes only the local copies. The server copies and their `remote_assets` rows are
     /// untouched; affected timeline stubs simply lose `hasLocal`.
     func freeUpSpace(_ plan: FreeUpSpacePlan) async -> ActionOutcome {
         var outcome = ActionOutcome()
-        guard !plan.localIdentifiers.isEmpty else { return outcome }
-
-        let assets = Array(resolver.resolve(plan.localIdentifiers).values)
+        guard !plan.isEmpty else { return outcome }
+        // The plan may have sat behind a confirmation while a photo was edited, so only what
+        // still qualifies is deleted.
+        let assets = await deletableAssets(among: Set(plan.localIdentifiers))
         guard !assets.isEmpty else { return outcome }
 
         do {
             try await editor.delete(assets: assets)
-            let ids = plan.localIdentifiers.map { AssetID.local($0) }
+            let ids = assets.map { AssetID.local($0.localIdentifier) }
             outcome.succeeded = ids
             // The assets remain in the timeline, now as remote-only.
             await timelineStore.refresh()

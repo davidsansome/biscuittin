@@ -95,7 +95,7 @@ enum BackupQueue {
     }
 
     /// Slack for the `Date` → `Double` round trip.
-    private static let modificationTolerance: TimeInterval = 0.5
+    static let modificationTolerance: TimeInterval = 0.5
 
     /// Brings backup_state in line with the library: adds rows for new assets and notices
     /// uploaded ones that have changed since their bytes were read.
