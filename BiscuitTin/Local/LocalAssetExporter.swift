@@ -154,25 +154,50 @@ final class LocalAssetExporter: @unchecked Sendable {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Whether deleting this asset would lose a file that backup never sends. Backup sends one
+    /// still or video, plus a Live Photo's video, so the RAW half of a RAW+JPEG pair and the
+    /// original behind an edit exist only on this device (and in iCloud).
+    static func hasFilesBackupLeavesBehind(_ asset: PHAsset) -> Bool {
+        // A burst's representative stands for photos the library does not list.
+        if asset.representsBurst { return true }
+        return hasFilesBackupLeavesBehind(PHAssetResource.assetResources(for: asset).map(\.type),
+                                          kind: MediaKind(asset))
+    }
+
+    /// Adjustment data counts: a slow-motion video keeps its slow section nowhere else.
+    static func hasFilesBackupLeavesBehind(_ types: [PHAssetResourceType], kind: MediaKind) -> Bool {
+        // PhotoKit could not say.
+        guard !types.isEmpty else { return true }
+        var sent = Set<PHAssetResourceType>()
+        if let primary = primaryType(among: types, isVideo: kind == .video) { sent.insert(primary) }
+        // With Live turned off the photo keeps its video, but backup treats it as a still.
+        if kind == .livePhoto, let motion = motionType(among: types) { sent.insert(motion) }
+        return types.count > sent.count
+    }
+
+    private static func primaryType(among types: [PHAssetResourceType], isVideo: Bool) -> PHAssetResourceType? {
+        let preferred: [PHAssetResourceType] = isVideo ? [.fullSizeVideo, .video] : [.fullSizePhoto, .photo]
+        return preferred.first(where: types.contains) ?? types.first { $0 != .adjustmentData }
+    }
+
+    private static func motionType(among types: [PHAssetResourceType]) -> PHAssetResourceType? {
+        [.fullSizePairedVideo, .pairedVideo].first(where: types.contains)
+    }
+
     /// The resource that represents the asset itself — the edited version when one exists, so
     /// the server receives what the user sees.
     static func primaryResource(for asset: PHAsset) -> PHAssetResource? {
         let resources = PHAssetResource.assetResources(for: asset)
-        let preferred: [PHAssetResourceType] = asset.mediaType == .video
-            ? [.fullSizeVideo, .video]
-            : [.fullSizePhoto, .photo]
-        for type in preferred {
-            if let match = resources.first(where: { $0.type == type }) { return match }
-        }
-        return resources.first
+        let type = primaryType(among: resources.map(\.type), isVideo: asset.mediaType == .video)
+        return resources.first { $0.type == type }
     }
 
     /// A Live Photo's video, the edited version when one exists. Nil for anything else.
     static func motionResource(for asset: PHAsset) -> PHAssetResource? {
         guard asset.mediaSubtypes.contains(.photoLive) else { return nil }
         let resources = PHAssetResource.assetResources(for: asset)
-        return resources.first { $0.type == .fullSizePairedVideo }
-            ?? resources.first { $0.type == .pairedVideo }
+        guard let type = motionType(among: resources.map(\.type)) else { return nil }
+        return resources.first { $0.type == type }
     }
 
     static func estimatedByteCount(for asset: PHAsset) -> Int64 {

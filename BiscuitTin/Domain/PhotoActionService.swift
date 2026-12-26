@@ -424,6 +424,7 @@ actor PhotoActionService {
                                                    hasServerMotion: withServerMotion.contains(identifier))
                 && FreeUpSpacePlan.isUnchanged(modified: asset.modificationDate,
                                                sinceBackup: verified[identifier] ?? .distantPast)
+                && !LocalAssetExporter.hasFilesBackupLeavesBehind(asset)
         }
     }
 

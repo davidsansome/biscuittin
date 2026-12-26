@@ -1520,6 +1520,10 @@ From a full review of the app. Each was reproduced in a test or traced in the co
 - **Free Up Space could delete an edit the server did not have.** It now skips a photo with an
   edit queued or being sent, or modified since the bytes the server holds were read, and checks
   again after the confirmation.
+- **Free Up Space could delete files that were never uploaded.** Backup sends one still or video
+  (and a Live Photo's video), so the RAW half of a RAW+JPEG pair, the original behind an edit,
+  a slow-motion video's settings and the rest of a burst exist only in the photo library. Those photos are no longer offered.
+  Uploading the extra files is not built.
 
 ### Live Photos (2026-12-22)
 

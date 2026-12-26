@@ -67,6 +67,43 @@ final class FreeUpSpaceTests: XCTestCase {
     }
 }
 
+// MARK: - Files backup never sends
+
+final class FilesLeftBehindTests: XCTestCase {
+    func testEverythingSentCanGo() {
+        XCTAssertFalse(LocalAssetExporter.hasFilesBackupLeavesBehind([.photo], kind: .image))
+        XCTAssertFalse(LocalAssetExporter.hasFilesBackupLeavesBehind([.photo, .pairedVideo], kind: .livePhoto))
+        XCTAssertFalse(LocalAssetExporter.hasFilesBackupLeavesBehind([.video], kind: .video))
+        XCTAssertFalse(LocalAssetExporter.hasFilesBackupLeavesBehind([.alternatePhoto], kind: .image),
+                       "a photo that is only RAW is sent as RAW")
+    }
+
+    func testRawPlusJPEGIsKept() {
+        XCTAssertTrue(LocalAssetExporter.hasFilesBackupLeavesBehind([.photo, .alternatePhoto], kind: .image))
+    }
+
+    func testVideoOfAPhotoWithLiveTurnedOffIsKept() {
+        XCTAssertTrue(LocalAssetExporter.hasFilesBackupLeavesBehind([.photo, .pairedVideo], kind: .image))
+    }
+
+    func testUnknownContentsAreKept() {
+        XCTAssertTrue(LocalAssetExporter.hasFilesBackupLeavesBehind([], kind: .image))
+    }
+
+    func testSlowMotionSettingsAreKept() {
+        XCTAssertTrue(LocalAssetExporter.hasFilesBackupLeavesBehind([.video, .adjustmentData], kind: .video))
+    }
+
+    func testOriginalBehindAnEditIsKept() {
+        XCTAssertTrue(LocalAssetExporter.hasFilesBackupLeavesBehind(
+            [.photo, .adjustmentData, .fullSizePhoto], kind: .image))
+        XCTAssertTrue(LocalAssetExporter.hasFilesBackupLeavesBehind(
+            [.video, .adjustmentData, .fullSizeVideo], kind: .video))
+        XCTAssertTrue(LocalAssetExporter.hasFilesBackupLeavesBehind(
+            [.photo, .fullSizePhoto, .pairedVideo, .fullSizePairedVideo], kind: .livePhoto))
+    }
+}
+
 private extension RemoteLibraryService {
     func setActivePushes(_ pushes: [String: Int]) { activePushes = pushes }
 }
