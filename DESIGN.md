@@ -1538,6 +1538,8 @@ From a full review of the app. Each was reproduced in a test or traced in the co
   and checks it before the header credential, and `URLSession.shared` kept it across Sign Out. All
   requests now go through `ImmichTransport`, which has no cookie store, and cookies saved by
   earlier versions are deleted at launch.
+- **Sign Out left the session alive on the server.** Sign Out and Remove Server Data now call
+  `POST /auth/logout` for a session token, without waiting for it. API keys are left alone.
 
 ### Live Photos (2026-12-22)
 

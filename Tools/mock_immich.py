@@ -602,6 +602,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(401, {"message": "Incorrect email or password"})
             return self._send(201, LOGIN_RESPONSE)
 
+        if path == "/api/auth/logout":
+            if not self._authorized():
+                return self._send(401, {"message": "Authentication required"})
+            return self._send(200, {"successful": True, "redirectUri": "/auth/login?autoLaunch=0"})
+
         if path == "/api/oauth/authorize":
             if not FEATURES["oauth"]:
                 return self._send(400, {"message": "OAuth is not enabled"})

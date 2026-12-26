@@ -195,6 +195,7 @@ final class SettingsViewModel: ObservableObject {
     /// stay, shown from the device library.
     func signOut() {
         let workID = beginWork(status: "Signing out…", cancellable: false)
+        session.revokeOnServer()
         session.signOut()
         state = session.state
         syncProgress = nil
@@ -217,6 +218,7 @@ final class SettingsViewModel: ObservableObject {
             guard let self else { return }
             defer { self.finishWork(workID) }
             await self.syncEngine.cancelUploads()
+            self.session.revokeOnServer()
             self.session.forgetServer()
             self.state = self.session.state
             try? await self.remoteLibrary.wipeCache()

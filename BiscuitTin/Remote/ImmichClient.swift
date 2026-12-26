@@ -53,6 +53,13 @@ actor ImmichClient {
                        authenticated: false)
     }
 
+    /// Ends the session this client's token belongs to, on the server.
+    func logout() async throws {
+        var request = try makeRequest(path: "/api/auth/logout", method: "POST", timeout: Self.metadataTimeout)
+        await applyCredential(to: &request)
+        _ = try await dataForRequest(request)
+    }
+
     // Unauthenticated, so a server can be identified and checked before any credentials exist.
     // `server/about` is not among them — see below.
 

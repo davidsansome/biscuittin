@@ -81,6 +81,16 @@ final class ImmichAuthSession: @unchecked Sendable {
         lock.withLock { currentCredentialLocked() }
     }
 
+    /// The server and the credential for it, read together: read apart, a sign-in between the
+    /// two could send one server's credential to another.
+    var connection: (baseURL: URL, credential: ImmichCredential)? {
+        lock.withLock {
+            guard let baseURL = defaults.string(forKey: Key.baseURL).flatMap(URL.init(string:)),
+                  let credential = currentCredentialLocked() else { return nil }
+            return (baseURL, credential)
+        }
+    }
+
     var usesAPIKey: Bool {
         lock.withLock { defaults.string(forKey: Key.credentialKind) == Key.apiKeyKind }
     }
@@ -200,6 +210,24 @@ final class ImmichAuthSession: @unchecked Sendable {
             return _onStateChange
         }
         notifyStateChange(newState, handler: handler)
+    }
+
+    /// Ends the current session on the server, so a copy of its token is worthless. Best effort:
+    /// signing out must work without the server. An API key is the user's to revoke, not ours.
+    ///
+    /// Reads the credential before returning, so the caller may sign out straight after; the
+    /// request itself is the returned task.
+    @discardableResult
+    func revokeOnServer(using urlSession: URLSession = ImmichTransport.session) -> Task<Void, Never>? {
+        guard let (baseURL, credential) = connection, case .accessToken = credential else { return nil }
+        let client = ImmichClient(baseURL: baseURL, session: urlSession, credentialProvider: { credential })
+        return Task {
+            do {
+                try await client.logout()
+            } catch {
+                Log.immich.info("Couldn't end the session on the server: \(error.localizedDescription, privacy: .public)")
+            }
+        }
     }
 
     func signOut() {
