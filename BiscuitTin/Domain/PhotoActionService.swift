@@ -298,8 +298,8 @@ actor PhotoActionService {
         var plan = DeletePlan()
         let resolved = await timelineStore.fullyResolvedAssets(for: ids)
         for id in ids {
-            guard let stub = resolved[id]?.stub else { continue }
-            switch (stub.hasLocal, stub.hasRemote) {
+            guard let asset = resolved[id] else { continue }
+            switch (asset.stub.hasLocal, asset.stub.hasRemote || asset.immichID != nil) {
             case (true, true): plan.both.append(id)
             case (true, false): plan.localOnly.append(id)
             case (false, true): plan.remoteOnly.append(id)
@@ -365,6 +365,14 @@ actor PhotoActionService {
                 await timelineStore.didFinishDeleting(localIdentifiers: localIdentifiers, hiddenRemoteIDs: [])
                 return outcome
             }
+        }
+
+        // Looked up again: an upload can finish while the system's confirmation is on screen.
+        if let remoteLibrary, let copies = try? await remoteLibrary.serverCopies(of: localIdentifiers) {
+            immichIDs = Array(Set(immichIDs).union(copies.values.joined()))
+            let uploadedMeanwhile = localOnly.filter { copies[$0.localIdentifier ?? ""] != nil }
+            localOnly.removeAll(where: uploadedMeanwhile.contains)
+            both += uploadedMeanwhile
         }
 
         // Then the server copy (D11): Immich moves it to its own trash, so this is recoverable.

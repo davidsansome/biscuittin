@@ -546,12 +546,16 @@ actor TimelineStore {
         for (id, asset) in await currentServerAssets(for: ids, missing: Set(ids).subtracting(base.keys)) {
             base[id] = asset
         }
-        var resolved = [AssetID: Asset]()
-        resolved.reserveCapacity(base.count)
-        for (id, asset) in base {
-            resolved[id] = await resolveRemoteFacet(for: asset)
+        // Not decided by `stub.hasRemote`, which trails an upload by a couple of seconds.
+        let unresolved = base.values.filter { $0.stub.hasLocal && $0.immichID == nil }
+        guard let remoteLibrary,
+              let copies = try? await remoteLibrary.serverCopies(of: unresolved.compactMap(\.localIdentifier))
+        else { return base }
+        for (id, asset) in base where asset.stub.hasLocal && asset.immichID == nil {
+            guard let immichID = asset.localIdentifier.flatMap({ copies[$0]?.first }) else { continue }
+            base[id] = Asset(id: asset.id, facets: asset.facets + [.remote(immichID: immichID)], stub: asset.stub)
         }
-        return resolved
+        return base
     }
 
     /// The current asset for each server-only id that an edit has retired, or nil if that has
@@ -573,19 +577,6 @@ actor TimelineStore {
         guard !wanted.isEmpty, let stubs = try? await remoteLibrary.remoteStubs(ids: Set(wanted.values)) else { return [] }
         let current = Dictionary(stubs.map { ($0.id, makeAsset(from: $0)) }) { first, _ in first }
         return wanted.map { (.remote($0.key), current[.remote($0.value)]) }
-    }
-
-    private func resolveRemoteFacet(for asset: Asset) async -> Asset {
-        guard asset.stub.hasLocal, asset.stub.hasRemote, asset.immichID == nil,
-              let localIdentifier = asset.localIdentifier,
-              let remoteLibrary else { return asset }
-
-        guard let immichID = try? await remoteLibrary.immichID(forLocalIdentifier: localIdentifier)
-        else { return asset }
-
-        return Asset(id: asset.id,
-                     facets: asset.facets + [.remote(immichID: immichID)],
-                     stub: asset.stub)
     }
 
     func neighbors(of id: AssetID) -> (prev: AssetID?, next: AssetID?) {

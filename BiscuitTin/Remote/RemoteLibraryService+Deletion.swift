@@ -18,6 +18,28 @@ extension RemoteLibraryService {
         }
     }
 
+    /// What the server holds of these photos, by local identifier. Read from the links alone,
+    /// which know of an upload as soon as it lands; the timeline hears a moment later.
+    func serverCopies(of localIdentifiers: [String]) throws -> [String: [String]] {
+        guard !hasNoCache, !localIdentifiers.isEmpty else { return [:] }
+        return try database.writer().read { db in try Self.serverCopies(of: localIdentifiers, in: db) }
+    }
+
+    static func serverCopies(of localIdentifiers: [String], in db: Database) throws -> [String: [String]] {
+        var copies = [String: [String]]()
+        for start in stride(from: 0, to: localIdentifiers.count, by: 500) {
+            let chunk = Array(localIdentifiers[start..<min(start + 500, localIdentifiers.count)])
+            for row in try Row.fetchAll(db, sql: """
+                SELECT local_identifier, immich_id FROM facet_links
+                WHERE immich_id IS NOT NULL
+                  AND local_identifier IN (\(databaseQuestionMarks(count: chunk.count)))
+                """, arguments: StatementArguments(chunk)) {
+                copies[row["local_identifier"], default: []].append(row["immich_id"])
+            }
+        }
+        return copies
+    }
+
     /// - Returns: `ids`, and what has replaced any of them since the caller looked.
     private func noteDeleted(_ ids: [String]) async throws -> [String] {
         let all = try await database.writer().write { db in

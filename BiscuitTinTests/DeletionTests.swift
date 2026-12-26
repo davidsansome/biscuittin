@@ -69,6 +69,23 @@ final class DeletionTests: XCTestCase {
         XCTAssertEqual(restored, ["a"])
     }
 
+    /// The timeline has not heard of the upload yet, but the link is there.
+    func testACopyUploadedMomentsAgoIsPartOfTheDelete() async throws {
+        let store = await fixture.makeStore()
+        await store.applyChange(.insert([AssetStub(id: .local("L1"), captureDate: Date(), hasLocal: true, hasRemote: false,
+                                                   kind: .image, durationSeconds: 0, pixelWidth: 100, pixelHeight: 100,
+                                                   latitude: .nan, longitude: .nan)]))
+        try await fixture.seed("a", checksum: "aa", local: "L1")
+        let plan = await fixture.makeActions(store).deletePlan(ids: [.local("L1")])
+        XCTAssertEqual(plan.both, [.local("L1")])
+        let copies = try await fixture.service.serverCopies(of: ["L1", "L2"])
+        XCTAssertEqual(copies, ["L1": ["a"]])
+
+        let outcome = await fixture.makeActions(store).delete(ids: [.local("L1")])
+        XCTAssertNil(outcome.firstError)
+        XCTAssertEqual(fixture.server.trashed, ["a"])
+    }
+
     /// Waiting cannot fix a refusal, so the photo must stay where the user can see it.
     func testRefusedDeleteIsReportedAndNotHidden() async throws {
         try await fixture.seed("a", checksum: "aa")
