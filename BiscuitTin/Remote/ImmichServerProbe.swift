@@ -55,7 +55,7 @@ enum ImmichServerProbe {
     /// Probes every candidate concurrently and returns the most preferred one that is a
     /// supported Immich server. Waiting on a preferred candidate only lasts until it fails, so a
     /// firewalled HTTPS port cannot hide a working HTTP server for longer than one timeout.
-    static func probe(_ input: String, session: URLSession = .shared) async throws -> ImmichServerInfo {
+    static func probe(_ input: String, session: URLSession = ImmichTransport.session) async throws -> ImmichServerInfo {
         let candidates = candidates(for: input)
         guard !candidates.isEmpty else { throw ImmichError.invalidURL }
 
@@ -111,7 +111,7 @@ enum ImmichServerProbe {
         return errors.min { rank($0) < rank($1) } ?? ImmichError.unreachable
     }
 
-    static func probe(candidate: URL, session: URLSession = .shared) async throws -> ImmichServerInfo {
+    static func probe(candidate: URL, session: URLSession = ImmichTransport.session) async throws -> ImmichServerInfo {
         let base = try await resolveWellKnown(candidate, session: session) ?? candidate
         let client = ImmichClient(baseURL: base, session: session, credentialProvider: { nil })
 

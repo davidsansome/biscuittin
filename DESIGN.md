@@ -1534,6 +1534,10 @@ From a full review of the app. Each was reproduced in a test or traced in the co
   uploads and is retried, and the duplicate check settles an upload that did land.
 - **`http://10.example.com` counted as a local address**, which hid the unencrypted-connection
   warning. Private ranges are now matched against whole IPv4 addresses only.
+- **The old account's cookie outranked a new API key.** Immich sets a session cookie at sign-in
+  and checks it before the header credential, and `URLSession.shared` kept it across Sign Out. All
+  requests now go through `ImmichTransport`, which has no cookie store, and cookies saved by
+  earlier versions are deleted at launch.
 
 ### Live Photos (2026-12-22)
 

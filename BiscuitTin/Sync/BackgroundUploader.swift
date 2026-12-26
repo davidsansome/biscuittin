@@ -66,7 +66,7 @@ final class BackgroundUploader: NSObject, @unchecked Sendable {
     private var session: URLSession {
         lock.lock(); defer { lock.unlock() }
         if let _session { return _session }
-        let config = URLSessionConfiguration.background(withIdentifier: Self.sessionIdentifier)
+        let config = ImmichTransport.withoutCookies(.background(withIdentifier: Self.sessionIdentifier))
         config.sessionSendsLaunchEvents = true
         // Uploads queued from the foreground should start now. The system treats those queued
         // from the background as discretionary whatever this says.

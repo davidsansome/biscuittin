@@ -30,7 +30,7 @@ actor ImmichClient {
     private static let binaryTimeout: TimeInterval = 60
 
     init(baseURL: URL,
-         session: URLSession = .shared,
+         session: URLSession = ImmichTransport.session,
          credentialProvider: @escaping @Sendable () async -> ImmichCredential?) {
         self.baseURL = baseURL
         self.session = session
@@ -38,7 +38,7 @@ actor ImmichClient {
     }
 
     init(baseURL: URL,
-         session: URLSession = .shared,
+         session: URLSession = ImmichTransport.session,
          tokenProvider: @escaping @Sendable () async -> String?) {
         self.init(baseURL: baseURL, session: session,
                   credentialProvider: { await tokenProvider().map(ImmichCredential.accessToken) })

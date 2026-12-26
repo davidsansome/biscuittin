@@ -54,6 +54,8 @@ final class AppEnvironment: ObservableObject {
                                                  resolver: resolver,
                                                  exporter: exporter,
                                                  registry: rotators)
+        // Before anything can make a request; AVFoundation reads the shared store on its own.
+        ImmichTransport.closeCookieStore()
         let onServerReachable: @Sendable () -> Void = {
             immichReachability.recordNetworkSuccess()
         }
