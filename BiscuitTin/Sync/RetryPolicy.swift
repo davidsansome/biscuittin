@@ -45,6 +45,14 @@ enum RetryPolicy {
         return .item
     }
 
+    /// Whether a queue should stop at this failure, because everything after it would meet the
+    /// same one: no network, or signed out. A server error can be about one item, such as a file
+    /// too large for a proxy, and must not hold up the rest.
+    static func stopsQueue(_ error: Error) -> Bool {
+        if case let ImmichError.http(status) = error, status != 429 { return false }
+        return kind(of: error) != .item
+    }
+
     /// PhotoKit itself refused to read the asset's bytes (e.g. an orphaned iCloud asset whose
     /// original is missing and unplayable even in Apple Photos). After repeated failures while
     /// online, these are marked `.ineligible` rather than staying "failed" forever.

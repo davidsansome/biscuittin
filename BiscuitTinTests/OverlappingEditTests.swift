@@ -138,6 +138,36 @@ final class OverlappingEditTests: XCTestCase {
         XCTAssertFalse(fixture.server.live.contains("orig"))
     }
 
+    func testAnEditTheServerFailsOnDoesNotBlockTheRest() async throws {
+        try await seedPhoto("a")
+        try await fixture.database.writer().write { db in try db.execute(sql: "DELETE FROM facet_links") }
+        try await seedPhoto("b")
+        let service = fixture.service
+        for id in ["a", "b"] {
+            try await service.enqueuePendingRotation(localIdentifier: nil, immichID: id, mediaKind: .image, clockwise: true)
+        }
+        fixture.server.failNext("GET", "/api/assets/a/original", status: 502)
+        await service.retryPendingEdits()
+        let waiting = try await service.queuedEdit(immichID: "a")
+        XCTAssertEqual(waiting?.retryCount, 1)
+        let done = try await service.queuedEdit(immichID: "b")
+        XCTAssertNil(done)
+        XCTAssertEqual(fixture.server.uploadsStarted, 1)
+    }
+
+    func testThreeServerErrorsInARowStopTheRetry() async throws {
+        let service = fixture.service
+        for id in ["a", "b", "c", "d"] {
+            try await fixture.seed(id, checksum: "sha-\(id)")
+            try await service.enqueuePendingRotation(localIdentifier: nil, immichID: id, mediaKind: .image, clockwise: true)
+            fixture.server.failNext("GET", "/api/assets/\(id)/original", status: 503)
+        }
+        await service.retryPendingEdits()
+        var retries = [Int]()
+        for id in ["a", "b", "c", "d"] { retries.append(try await service.queuedEdit(immichID: id)?.retryCount ?? -1) }
+        XCTAssertEqual(retries, [1, 1, 1, 0])
+    }
+
     /// The asset left behind is the first rotation's result, not the one the caller knew.
     func testARetryRetiresTheAssetThatWasActuallyReplaced() async throws {
         try await seedPhoto()

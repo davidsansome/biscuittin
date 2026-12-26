@@ -94,8 +94,8 @@ extension RemoteLibraryService {
     }
 
     /// Drains the queue, one edit at a time. Safe to call often — each edit either reconciles
-    /// and clears, or fails and waits (D22). A failure that is not the edit's fault (no
-    /// network, server down, signed out) stops the drain without counting against anything.
+    /// and clears, or fails and waits (D22). Having no network or being signed out stops the
+    /// drain without counting against anything, and so do a few server errors in a row.
     func retryPendingEdits() async {
         guard !isRetryingEdits else { return }
         isRetryingEdits = true
@@ -117,30 +117,36 @@ extension RemoteLibraryService {
         let edits = (try? await writer.read { db in
             try PendingEditRecord
                 .filter(sql: "next_attempt_at <= ?", arguments: [now])
+                .order(sql: "next_attempt_at, updated_at")
                 .fetchAll(db)
         }) ?? []
         guard !edits.isEmpty else { return }
 
+        var serverErrors = 0
         for edit in edits {
             do {
                 try Task.checkCancellation()
                 try await reconcile(edit)
                 try await clearPendingEdit(edit)
+                serverErrors = 0
             } catch {
                 var underlying = error
                 if let incomplete = error as? ReplacementIncomplete {
                     underlying = incomplete.underlying
                 }
-                switch RetryPolicy.kind(of: underlying) {
-                case .transient, .authentication:
-                    return
-                case .item:
-                    Log.immich.error("Pending edit retry failed: \(underlying.localizedDescription, privacy: .public)")
-                    try? await bumpPendingEditFailure(id: edit.id, error: underlying.localizedDescription)
+                if RetryPolicy.stopsQueue(underlying) { return }
+                Log.immich.error("Pending edit retry failed: \(underlying.localizedDescription, privacy: .public)")
+                try? await bumpPendingEditFailure(id: edit.id, error: underlying.localizedDescription)
+                if RetryPolicy.kind(of: underlying) == .transient {
+                    serverErrors += 1
+                    if serverErrors == Self.maxServerErrors { return }
                 }
             }
         }
     }
+
+    /// This many in a row mean the server is in trouble, not the edits.
+    private static let maxServerErrors = 3
 
     private func reconcile(_ edit: PendingEditRecord) async throws {
         switch edit.editType {

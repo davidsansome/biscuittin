@@ -13,6 +13,16 @@ final class RetryPolicyTests: XCTestCase {
         XCTAssertEqual(RetryPolicy.delay(afterFailures: 50), 21_600)
     }
 
+    func testOnlyTroubleEveryItemWouldMeetStopsAQueue() {
+        for error: Error in [ImmichError.unreachable, ImmichError.unauthorized, ImmichError.http(status: 429), CancellationError(),
+                             URLError(.notConnectedToInternet), PHPhotosError(.networkAccessRequired)] {
+            XCTAssertTrue(RetryPolicy.stopsQueue(error), "\(error)")
+        }
+        for error: Error in [ImmichError.http(status: 502), ImmichError.http(status: 400), PHPhotosError(.invalidResource)] {
+            XCTAssertFalse(RetryPolicy.stopsQueue(error), "\(error)")
+        }
+    }
+
     func testCancellationIsTransient() {
         XCTAssertEqual(RetryPolicy.kind(of: CancellationError()), .transient)
         XCTAssertEqual(RetryPolicy.kind(of: URLError(.cancelled)), .transient)
