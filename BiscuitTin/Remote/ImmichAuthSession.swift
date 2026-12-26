@@ -257,14 +257,12 @@ final class ImmichAuthSession: @unchecked Sendable {
     /// Called when a request comes back 401: the token is dead and cannot be renewed without
     /// the password, which is never stored.
     ///
-    /// When `rejected` is supplied, expiration only takes effect if the session still holds that
-    /// exact credential, preventing a stale 401 from wiping a newer sign-in.
-    func markExpired(ifCredentialMatches rejected: ImmichCredential? = nil) {
+    /// Expiration only takes effect if the session still holds the rejected credential, so a
+    /// stale 401 cannot wipe a newer sign-in.
+    func markExpired(ifCredentialMatches rejected: ImmichCredential?) {
         let result: (expired: Bool, handler: ((State) -> Void)?) = lock.withLock {
             guard case .signedIn = cachedState else { return (false, nil) }
-            if let rejected, currentCredentialLocked() != rejected {
-                return (false, nil)
-            }
+            guard let rejected, currentCredentialLocked() == rejected else { return (false, nil) }
             Keychain.remove(Key.token)
             cachedState = .expired
             return (true, _onStateChange)

@@ -1546,6 +1546,8 @@ From a full review of the app. Each was reproduced in a test or traced in the co
 - **An upload that finished after switching accounts counted as a backup on the new one**, which
   never received the photo. Uploads now carry the sign-in they were queued under, and an outcome
   from an earlier one only returns the photo to the queue.
+- **A late 401 from an old upload could end a new sign-in.** A refused upload now makes the engine check the current credential against
+  `/users/me`, and only that being refused expires the session.
 
 ### Live Photos (2026-12-22)
 

@@ -78,6 +78,8 @@ actor SyncEngine {
     private var uploadsInFlight = 0
     private var rateTicker: Task<Void, Never>?
     private var linksNotice: Task<Void, Never>?
+    /// Several uploads can be refused at once; they share one check of the credential.
+    private var credentialCheck: (signInID: String?, task: Task<Void, Never>)?
     /// Set when an edit was queued for the server: by an upload that landed bytes older than
     /// the asset it came from (`queueReconcileIfEdited`), or by the library scan.
     private var hasQueuedEdits = false
@@ -351,7 +353,11 @@ actor SyncEngine {
             Log.sync.info("Sync paused, network unavailable: \(error.localizedDescription, privacy: .public)")
         } catch {
             Log.sync.error("Sync failed: \(error.localizedDescription, privacy: .public)")
-            await status.setError(error.userMessage)
+            if error as? ImmichError == .unauthorized {
+                await confirmCredentialRejected()
+            } else {
+                await status.setError(error.userMessage)
+            }
         }
         isRunning = false
         await status.setPhase(networkWait ?? (uploadsInFlight > 0 ? .uploading : .idle))
@@ -737,7 +743,7 @@ actor SyncEngine {
                 try MotionQueue.markOwed(db, identifier, motionID: try MotionQueue.entry(db, identifier)?.motionID,
                                          now: Date())
             }
-            if kind == .authentication { session.markExpired() }
+            if kind == .authentication { await confirmCredentialRejected() }
         case .item:
             let cap = RetryPolicy.isPhotoKitError(error) ? BackupQueue.persistentFailureThreshold : nil
             let message = error.localizedDescription
@@ -1157,12 +1163,39 @@ actor SyncEngine {
             try? await mark(identifier, state: .pending, error: nil)
         case .authentication:
             try? await mark(identifier, state: .pending, error: nil)
-            session.markExpired()
+            await confirmCredentialRejected()
         case .item:
             let cap = RetryPolicy.isPhotoKitError(error) ? BackupQueue.persistentFailureThreshold : nil
             try? await bumpFailure(identifier, error: error.localizedDescription, ineligibleAfter: cap)
         }
         return kind
+    }
+
+    /// Expires the session only if the server refuses the credential it holds now.
+    ///
+    /// An upload carries the credential it was queued with, possibly in an earlier process, so its
+    /// 401 can arrive after the user has signed in again. It can also be a 403, from an API key
+    /// that may not upload but is otherwise fine.
+    private func confirmCredentialRejected() async {
+        let signInID = session.signInID
+        if let credentialCheck, credentialCheck.signInID == signInID { return await credentialCheck.task.value }
+        let check = Task { await checkCredential() }
+        credentialCheck = (signInID, check)
+        await check.value
+        if credentialCheck?.task == check { credentialCheck = nil }
+    }
+
+    private func checkCredential() async {
+        guard let (baseURL, credential) = session.connection else { return }
+        do {
+            _ = try await ImmichClient(baseURL: baseURL, credentialProvider: { credential }).me()
+            guard session.credential == credential else { return }
+            await status.setError("Immich refused an upload. Check that your account or API key may add photos.")
+        } catch ImmichError.unauthorized {
+            session.markExpired(ifCredentialMatches: credential)
+        } catch {
+            // Unknown until the server answers; the next upload asks again.
+        }
     }
 
     /// Recomputes the badge count (requirement 14). Callers outside a run, such as Settings
