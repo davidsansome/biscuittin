@@ -461,7 +461,7 @@ actor SyncEngine {
         for identifier in identifiers {
             try Task.checkCancellation()
             guard let asset = assets[identifier] else {
-                try await mark(identifier, state: .ineligible, error: "Asset no longer exists")
+                try await forgetMissing(identifier)
                 continue
             }
             do {
@@ -638,7 +638,7 @@ actor SyncEngine {
             guard networkWait == nil, !isServerPaused else { break }
             guard queuedBytes < Self.maxQueuedBytes || (queued == 0 && inFlight.isEmpty) else { break }
             guard let asset = assets[identifier] else {
-                try await mark(identifier, state: .ineligible, error: "Asset no longer exists")
+                try await forgetMissing(identifier)
                 continue
             }
             if let bytes = try await enqueueUpload(asset: asset, identifier: identifier, client: client) {
@@ -1189,6 +1189,17 @@ actor SyncEngine {
             arguments.append(identifier)
             try db.execute(sql: "UPDATE backup_state SET \(clauses.joined(separator: ", ")) WHERE local_identifier = ?",
                            arguments: StatementArguments(arguments))
+        }
+    }
+
+    /// Drops a queued photo the library no longer has. That can be temporary: access narrowed to
+    /// some photos, or iCloud Photos still loading. The scan queues it again if it comes back.
+    private func forgetMissing(_ identifier: String) async throws {
+        try await database.writer().write { db in
+            try db.execute(sql: "DELETE FROM backup_state WHERE local_identifier = ?", arguments: [identifier])
+            try db.execute(sql: "UPDATE facet_links SET local_identifier = NULL WHERE local_identifier = ?",
+                           arguments: [identifier])
+            try db.execute(sql: "DELETE FROM facet_links WHERE local_identifier IS NULL AND immich_id IS NULL")
         }
     }
 

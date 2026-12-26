@@ -310,6 +310,11 @@ final class AppDatabase: @unchecked Sendable {
             try db.create(index: "idx_backup_checksum", on: "backup_state", columns: ["checksum_hex"], ifNotExists: true)
         }
 
+        migrator.registerMigration("v14-forget-missing-photos") { db in
+            // Never retried, though the photo may be back. The library scan adds it afresh if so.
+            try db.execute(sql: "DELETE FROM backup_state WHERE state = 'ineligible' AND last_error = 'Asset no longer exists'")
+        }
+
         return migrator
     }
 }

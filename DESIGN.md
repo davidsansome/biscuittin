@@ -1605,6 +1605,9 @@ From a full review of the app. Each was reproduced in a test or traced in the co
 - **One edit the server kept failing on blocked every edit queued after it.** The retry stopped at
   the first 5xx. That edit now waits its turn and the rest go ahead; three server errors in a
   row still stop it.
+- **A photo missing from the library for a moment was never backed up.** Narrowed photo access or
+  iCloud Photos still loading marked it as impossible to back up. It now leaves the queue, and the
+  next library scan that sees it queues it again.
 
 ### Live Photos (2026-12-22)
 

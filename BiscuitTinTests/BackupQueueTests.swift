@@ -54,6 +54,31 @@ final class EditsAcrossSignOutTests: XCTestCase {
     }
 }
 
+final class MissingPhotoTests: XCTestCase {
+    func testPhotosGivenUpOnAsMissingAreQueuedAgain() throws {
+        let db = try DatabaseQueue()
+        try AppDatabase.migrator.migrate(db, upTo: "v11-deleted-uploads")
+        try db.write { db in
+            for (id, error) in [("Back", "Asset no longer exists"), ("Rejected", "Rejected by server")] {
+                try db.execute(sql: """
+                    INSERT INTO backup_state (local_identifier, state, last_error, updated_at) VALUES (?, 'ineligible', ?, 0)
+                    """, arguments: [id, error])
+            }
+        }
+        try AppDatabase.migrator.migrate(db)
+        let now = Date()
+        let rows = ["Back", "Rejected"].map {
+            BackupQueue.LibraryRow(identifier: $0, created: now, modified: now, kind: .image)
+        }
+        let states = try db.write { db in
+            _ = try BackupQueue.applyLibraryScan(db, rows: rows, anchor: nil, now: now)
+            return try Row.fetchAll(db, sql: "SELECT local_identifier, state FROM backup_state")
+                .reduce(into: [String: String]()) { $0[$1["local_identifier"]] = $1["state"] }
+        }
+        XCTAssertEqual(states, ["Back": "pending", "Rejected": "ineligible"])
+    }
+}
+
 final class SignOutStopsBackupTests: XCTestCase {
     @MainActor
     func testSignOutTurnsBackupOffAndAsksAgainNextTime() async throws { try await check(remove: false) }
