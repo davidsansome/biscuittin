@@ -45,6 +45,7 @@ final class ImmichAuthSession: @unchecked Sendable {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        Keychain.tighten(Key.token)
         if Keychain.get(Key.token) != nil, let email = defaults.string(forKey: Key.email) {
             cachedState = .signedIn(email: email,
                                     serverVersion: defaults.string(forKey: Key.serverVersion))

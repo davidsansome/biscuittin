@@ -1021,7 +1021,7 @@ Non-negotiable rules for every implementing agent. PR-blocking, not aspirational
   URLSession), `BGTaskSchedulerPermittedIdentifiers`, ATS per D14. (Reverse
   geocoding of EXIF coordinates needs no location permission.)
 - **Privacy**: credentials only in memory during login; token in Keychain
-  (`kSecAttrAccessibleAfterFirstUnlock` so background sync can auth). No analytics.
+  (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` so background sync can auth). No analytics.
 - **Logging**: `os.Logger` categories: `timeline`, `immich`, `sync`, `ui`, `perf`.
 
 ---
@@ -1551,6 +1551,8 @@ From a full review of the app. Each was reproduced in a test or traced in the co
 - **API keys followed redirects to other hosts.** `URLSession` strips only `Authorization`.
   `RedirectGuard` strips both, unless the host and port are the same or HTTP became HTTPS. Background
   uploads and video playback are not covered: iOS follows their redirects without asking the app.
+- **The stored token could move to another device in a backup.** Its Keychain item is now
+  this-device-only, including one stored by an earlier version. A restored phone signs in again.
 
 ### Live Photos (2026-12-22)
 
