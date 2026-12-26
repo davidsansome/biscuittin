@@ -371,9 +371,21 @@ actor PhotoActionService {
             }
         }
 
+        var noteError: Error?
         // Looked up again: an upload can finish while the system's confirmation is on screen.
         if !localIdentifiers.isEmpty, let remoteLibrary {
-            let copies = (try? await remoteLibrary.noteLocalDeletion(of: localIdentifiers)) ?? [:]
+            var copies = [String: [String]]()
+            do {
+                copies = try await remoteLibrary.noteLocalDeletion(of: localIdentifiers)
+                // Only what is linked to them now. A copy linked to an identical photo since the
+                // caller looked is that one's backup.
+                immichIDs = remoteOnly.compactMap { resolved[$0]?.immichID }
+                let kept = both.filter { copies[resolved[$0]?.localIdentifier ?? ""] == nil }
+                both.removeAll(where: kept.contains)
+                localOnly += kept
+            } catch {
+                noteError = error
+            }
             await cancelUploads(localIdentifiers)
             immichIDs = Array(Set(immichIDs).union(copies.values.joined()))
             let uploadedMeanwhile = localOnly.filter { copies[$0.localIdentifier ?? ""] != nil }
@@ -386,6 +398,8 @@ actor PhotoActionService {
         var remoteFailed = false
         if !immichIDs.isEmpty, let remoteLibrary {
             do {
+                // Without knowing what identical photos rely on, nothing may go.
+                if let noteError { throw noteError }
                 try await remoteLibrary.deleteRemote(ids: immichIDs)
             } catch {
                 remoteFailed = true

@@ -232,7 +232,21 @@ final class RemoteFixture {
     private let urlSession: URLSession
     private let suiteName = "fixture-\(UUID().uuidString)"
 
+    /// Local identifiers the photo library is to be thought to have.
+    var photosHere: Set<String> = [] { didSet { library.photos = photosHere } }
+    private final class Library: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _photos = Set<String>()
+        var photos: Set<String> {
+            get { lock.withLock { _photos } }
+            set { lock.withLock { _photos = newValue } }
+        }
+    }
+    private let library: Library
+
     init() throws {
+        let library = Library()
+        self.library = library
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("fixture-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         FakeImmichProtocol.register(server, host: host)
@@ -246,7 +260,9 @@ final class RemoteFixture {
         defaults = UserDefaults(suiteName: suiteName)!
         session = ImmichAuthSession(defaults: defaults)
         service = RemoteLibraryService(database: database, session: session, resolver: resolver,
-                                       exporter: LocalAssetExporter(), clientProvider: { client })
+                                       exporter: LocalAssetExporter(),
+                                       photosStillHere: { library.photos.intersection($0) },
+                                       clientProvider: { client })
     }
 
     func tearDown() {

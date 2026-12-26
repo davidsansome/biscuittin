@@ -84,6 +84,8 @@ extension RemoteLibraryService {
                 if let uploadedID, uploadedID != immichID { try Self.noteDeletedEdit(db, uploadedID) }
                 return
             }
+            if let uploadedID, uploadedID != immichID,
+               try Self.noteDeletedEdit(db, ofPhoto: localIdentifier, newID: uploadedID, isNew: nil) { return }
             try PendingEditRecord.upsert(db, localIdentifier: localIdentifier, immichID: immichID,
                                          editType: editType, mediaKind: mediaKind, payload: payload,
                                          uploadedID: uploadedID, uploadedChecksum: uploadedChecksum,

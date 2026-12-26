@@ -305,6 +305,11 @@ final class AppDatabase: @unchecked Sendable {
             }
         }
 
+        migrator.registerMigration("v13-backup-checksum-index") { db in
+            // For finding identical photos on every delete and edit.
+            try db.create(index: "idx_backup_checksum", on: "backup_state", columns: ["checksum_hex"], ifNotExists: true)
+        }
+
         return migrator
     }
 }

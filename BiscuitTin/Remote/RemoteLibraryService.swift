@@ -125,11 +125,18 @@ actor RemoteLibraryService {
          exporter: LocalAssetExporter,
          registry: RotatorRegistry = .v1,
          maxLinesPerCommit: Int = 20_000,
+         photosStillHere: (@Sendable ([String]) -> Set<String>)? = nil,
          clientFactory: (@Sendable (URL) -> ImmichClient)? = nil,
          clientProvider: (@Sendable () throws -> ImmichClient)? = nil) {
         self.database = database
         self.clientProvider = clientProvider
         self.maxLinesPerCommit = maxLinesPerCommit
+        self.photosStillHere = photosStillHere ?? { identifiers in
+            var found = Set<String>()
+            PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil)
+                .enumerateObjects { asset, _, _ in found.insert(asset.localIdentifier) }
+            return found
+        }
         self.session = session
         self.resolver = resolver
         self.exporter = exporter
@@ -169,6 +176,8 @@ actor RemoteLibraryService {
     /// time, with a line cap only to bound memory when the network outpaces the interval.
     private static let commitInterval: Duration = .seconds(2)
     private let maxLinesPerCommit: Int
+    /// Which of these photos the device's library still has.
+    private let photosStillHere: @Sendable ([String]) -> Set<String>
 
     /// Streams every change since the server-tracked cursor (or the whole library, when `reset`
     /// is true) and applies it as it arrives. Replaces the old paged full/delta sync and the
@@ -859,6 +868,42 @@ actor RemoteLibraryService {
                 WHERE local_identifier = ? AND immich_id IS NOT NULL
                 """, arguments: [localIdentifier])
         }
+    }
+
+    /// Identical photos on this device share one server copy, which is linked to only one of them.
+    /// Finds, for each server copy linked to one of `localIdentifiers`, another photo here that
+    /// relies on it.
+    func sharers(of localIdentifiers: [String], in db: Database) throws -> [String: String] {
+        let leaving = Set(localIdentifiers)
+        var rows = [(immichID: String, other: String)]()
+        for start in stride(from: 0, to: localIdentifiers.count, by: 500) {
+            let chunk = Array(localIdentifiers[start..<min(start + 500, localIdentifiers.count)])
+            rows += try Row.fetchAll(db, sql: """
+                SELECT l.immich_id, b.local_identifier FROM facet_links l
+                JOIN backup_state b ON b.checksum_hex = l.checksum_hex
+                WHERE l.immich_id IS NOT NULL AND b.state = 'uploaded'
+                  AND l.local_identifier IN (\(databaseQuestionMarks(count: chunk.count)))
+                """, arguments: StatementArguments(chunk)).map { ($0["immich_id"], $0["local_identifier"]) }
+        }
+        rows.removeAll { leaving.contains($0.other) }
+        guard !rows.isEmpty else { return [:] }
+        // The table can still list photos deleted outside the app.
+        let here = photosStillHere(rows.map(\.other))
+        return rows.reduce(into: [:]) { if here.contains($1.other) { $0[$1.immichID] = $1.other } }
+    }
+
+    /// A photo here that has `immichID` as its backup, other than `localIdentifier`.
+    func sharer(of immichID: String, besides localIdentifier: String?) throws -> String? {
+        let others = try database.writer().read { db in
+            try String.fetchAll(db, sql: """
+                SELECT b.local_identifier FROM facet_links l
+                JOIN backup_state b ON b.checksum_hex = l.checksum_hex
+                WHERE l.immich_id = ? AND b.state = 'uploaded' AND b.local_identifier IS NOT ?
+                """, arguments: [immichID, localIdentifier])
+        }
+        guard !others.isEmpty else { return nil }
+        let here = photosStillHere(others)
+        return others.first(where: here.contains)
     }
 
     // MARK: - Cache lifecycle

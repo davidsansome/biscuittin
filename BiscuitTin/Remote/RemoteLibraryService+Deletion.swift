@@ -27,9 +27,17 @@ extension RemoteLibraryService {
 
     /// Forgets photos just deleted from this device, and returns the server's copies of them. For
     /// one still uploading, `claimDeletedUpload` catches the new copy when it lands.
+    ///
+    /// A copy that an identical photo still relies on is linked to that photo instead, and is not
+    /// returned.
     func noteLocalDeletion(of localIdentifiers: [String]) throws -> [String: [String]] {
         guard !hasNoCache, !localIdentifiers.isEmpty else { return [:] }
-        return try database.writer().write { db in
+        let (copies, handedOver) = try database.writer().write { db in
+            let sharers = try sharers(of: localIdentifiers, in: db)
+            for (immichID, other) in sharers {
+                try db.execute(sql: "UPDATE facet_links SET local_identifier = ? WHERE immich_id = ?",
+                               arguments: [other, immichID])
+            }
             let copies = try Self.serverCopies(of: localIdentifiers, in: db)
             for identifier in localIdentifiers {
                 // Without its rows, a photo recovered from Recently Deleted is backed up afresh.
@@ -52,8 +60,10 @@ extension RemoteLibraryService {
                 }
             }
             try db.execute(sql: "DELETE FROM facet_links WHERE local_identifier IS NULL AND immich_id IS NULL")
-            return copies
+            return (copies, !sharers.isEmpty)
         }
+        if handedOver { changesContinuation.yield(.links) }
+        return copies
     }
 
     /// Whether the photo behind a finished upload was deleted while it was on its way. If so, the
@@ -120,14 +130,25 @@ extension RemoteLibraryService {
     /// `isNew` says whether the edit made `newID`, rather than finding it on the server, if known.
     static func noteDeletedEdit(_ db: Database, oldID: String, newID: String, isNew: Bool?) throws -> Bool {
         guard try isDeleted(db, oldID) else { return false }
-        if newID != oldID {
-            switch isNew {
-            case true?: try noteDeleted(db, newID)
-            case false?: break   // an asset of its own
-            case nil: try noteDeletedEdit(db, newID)
-            }
-        }
+        if newID != oldID { try noteDeletedEdit(db, newID, isNew: isNew) }
         return true
+    }
+
+    /// The same for one of two identical photos, whose server copy stays for the other.
+    static func noteDeletedEdit(_ db: Database, ofPhoto localIdentifier: String?, newID: String, isNew: Bool?) throws -> Bool {
+        guard let localIdentifier,
+              try BackupStateRecord.filter(sql: "local_identifier = ?", arguments: [localIdentifier]).fetchCount(db) == 0
+        else { return false }
+        try noteDeletedEdit(db, newID, isNew: isNew)
+        return true
+    }
+
+    private static func noteDeletedEdit(_ db: Database, _ newID: String, isNew: Bool?) throws {
+        switch isNew {
+        case true?: try noteDeleted(db, newID)
+        case false?: break   // an asset of its own
+        case nil: try noteDeletedEdit(db, newID)
+        }
     }
 
     /// Deletes the result of an edit whose photo was deleted. One already in the cache may be an

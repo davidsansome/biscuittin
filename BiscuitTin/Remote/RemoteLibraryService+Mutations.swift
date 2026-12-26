@@ -248,13 +248,16 @@ extension RemoteLibraryService {
                            localModifiedAt: Date?, width: Int?, height: Int?,
                            swapDimensions: Bool = true, livePhotoVideoID: String?) async throws {
         // Checked again when the result is recorded; here it saves bringing `newID` out of the trash.
+        let photo = localIdentifier ?? edit?.localIdentifier
         let wasDeleted = try await database.writer().write { db in
-            try Self.noteDeletedEdit(db, oldID: oldID, newID: newID, isNew: isNew)
+            if try Self.noteDeletedEdit(db, oldID: oldID, newID: newID, isNew: isNew) { return true }
+            return newID == oldID ? false : try Self.noteDeletedEdit(db, ofPhoto: photo, newID: newID, isNew: isNew)
         }
         if wasDeleted {
             try? await sendDeletions()
             return
         }
+        var sharer: String?
         // `newID == oldID`: the server already holds these bytes as this very asset.
         if newID != oldID {
             let client = try makeClient()
@@ -267,13 +270,22 @@ extension RemoteLibraryService {
             // whatever date it already had.
             try await client.updateCaptureDate(id: newID, to: capture.instant,
                                                offsetSeconds: capture.offsetSeconds)
-            // Only trash the original once the replacement is safely stored.
-            try await trashOnServer([oldID], client: client)
+            // Only trash the original once the replacement is safely stored, and only if no
+            // identical photo here has it as its backup.
+            sharer = try self.sharer(of: oldID, besides: photo)
+            // Deleted since: its copy may have been handed over to a photo that has gone as well.
+            if try await database.writer().write({ db in
+                try Self.noteDeletedEdit(db, ofPhoto: photo, newID: newID, isNew: isNew)
+            }) {
+                try? await sendDeletions()
+                return
+            }
+            if sharer == nil { try await trashOnServer([oldID], client: client) }
         }
         try await repointAfterReplacement(oldID: oldID, newID: newID, newChecksumHex: newChecksumHex, settling: edit, isNew: isNew,
                                           record: record, localIdentifier: localIdentifier,
                                           localModifiedAt: localModifiedAt, width: width, height: height,
-                                          swapDimensions: swapDimensions, livePhotoVideoID: livePhotoVideoID)
+                                          swapDimensions: swapDimensions, livePhotoVideoID: livePhotoVideoID, sharer: sharer)
     }
 
     // MARK: - Live Photo videos (§23)
@@ -384,14 +396,19 @@ extension RemoteLibraryService {
                                          settling edit: PendingEditRecord?, isNew: Bool?,
                                          record: RemoteAssetRecord, localIdentifier: String?,
                                          localModifiedAt: Date?, width: Int?, height: Int?,
-                                         swapDimensions: Bool, livePhotoVideoID: String?) async throws {
+                                         swapDimensions: Bool, livePhotoVideoID: String?, sharer: String?) async throws {
         let writer = try database.writer()
         let wasDeleted = try await writer.write { db -> Bool in
             if try Self.noteDeletedEdit(db, oldID: oldID, newID: newID, isNew: isNew) { return true }
-            let linkedLocal = try localIdentifier ?? String.fetchOne(db, sql: """
+            let photo = localIdentifier ?? edit?.localIdentifier
+            if sharer != nil, try Self.noteDeletedEdit(db, ofPhoto: photo, newID: newID, isNew: isNew) { return true }
+            var linkedLocal = try photo ?? String.fetchOne(db, sql: """
                 SELECT local_identifier FROM facet_links
                 WHERE immich_id = ? AND local_identifier IS NOT NULL LIMIT 1
                 """, arguments: [oldID])
+
+            // The link is the other photo's, which keeps the original.
+            if photo == nil, linkedLocal == sharer { linkedLocal = nil }
 
             var replaced = record
             replaced.immichID = newID
@@ -415,7 +432,7 @@ extension RemoteLibraryService {
             replaced.isTrashed = false
             replaced.updatedAt = Date().timeIntervalSince1970
             try replaced.save(db)
-            if newID != oldID {
+            if newID != oldID, sharer == nil {
                 try db.execute(sql: "DELETE FROM remote_assets WHERE immich_id = ?", arguments: [oldID])
                 try Self.recordReplacement(db, oldID: oldID, newID: newID)
             }
@@ -433,6 +450,13 @@ extension RemoteLibraryService {
                 ON CONFLICT(checksum_hex) DO UPDATE SET
                     local_identifier = excluded.local_identifier, immich_id = excluded.immich_id
                 """, arguments: [newChecksumHex, linkedLocal, newID])
+            if let sharer {
+                try db.execute(sql: """
+                    INSERT INTO facet_links (checksum_hex, local_identifier, immich_id) VALUES (?, ?, ?)
+                    ON CONFLICT(checksum_hex) DO UPDATE SET
+                        local_identifier = excluded.local_identifier, immich_id = excluded.immich_id
+                    """, arguments: [record.checksumHex, sharer, oldID])
+            }
             try db.execute(sql: "DELETE FROM facet_links WHERE local_identifier IS NULL AND immich_id IS NULL")
 
             // Only when the bytes pushed are the local photo's own: otherwise backup_state
@@ -440,10 +464,11 @@ extension RemoteLibraryService {
             if let localIdentifier {
                 try db.execute(sql: """
                     UPDATE backup_state
-                    SET checksum_hex = ?, state = 'uploaded', modified_at = ?,
+                    SET checksum_hex = ?, state = 'uploaded', modified_at = ?, updated_at = ?,
                         retry_count = 0, next_attempt_at = 0, last_error = NULL
                     WHERE local_identifier = ?
-                    """, arguments: [newChecksumHex, localModifiedAt?.timeIntervalSince1970, localIdentifier])
+                    """, arguments: [newChecksumHex, localModifiedAt?.timeIntervalSince1970,
+                                     Date().timeIntervalSince1970, localIdentifier])
                 if let livePhotoVideoID {
                     try MotionQueue.markDone(db, localIdentifier, motionID: livePhotoVideoID, now: Date())
                 }

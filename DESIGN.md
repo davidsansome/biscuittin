@@ -1587,6 +1587,9 @@ From a full review of the app. Each was reproduced in a test or traced in the co
 - **An upload or edit that finished during a full sync lost its link to the photo**, which then
   showed twice. The end of a full sync drops what the server did not mention; it now keeps what
   this device sent after the sync began.
+- **Deleting or editing one of two identical photos removed the other's backup.** They share one
+  server copy, linked to only one of them. Deleting now hands the copy over to the photo that
+  stays, and editing leaves it in place beside the edited one.
 
 ### Live Photos (2026-12-22)
 
