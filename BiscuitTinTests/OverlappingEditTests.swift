@@ -111,6 +111,33 @@ final class OverlappingEditTests: XCTestCase {
         XCTAssertEqual(try orientation(try XCTUnwrap(fixture.server.live.first)), before)
     }
 
+    func testAnEditCarriesTheAlbumsOver() async throws {
+        try await seedPhoto()
+        try await fixture.service.rotateRemote(immichID: "orig", clockwise: true, rotator: ImageRotator())
+        XCTAssertEqual(fixture.server.detailCopies, [["orig", try XCTUnwrap(fixture.server.live.first)]])
+    }
+
+    func testAKeyThatMayNotCopyDetailsCanStillEdit() async throws {
+        try await seedPhoto()
+        fixture.server.failNext("PUT", "/api/assets/copy", status: 403)
+        try await fixture.service.rotateRemote(immichID: "orig", clockwise: true, rotator: ImageRotator())
+        XCTAssertEqual(fixture.server.live.count, 1)
+        XCTAssertNotEqual(fixture.server.live, ["orig"])
+    }
+
+    func testAlbumsThatCouldNotBeCopiedYetKeepTheOriginal() async throws {
+        try await seedPhoto()
+        let service = fixture.service
+        fixture.server.failNext("PUT", "/api/assets/copy", status: 503)
+        try? await service.rotateRemote(immichID: "orig", clockwise: true, rotator: ImageRotator())
+        XCTAssertEqual(fixture.server.live.count, 2)
+        XCTAssertTrue(fixture.server.live.contains("orig"))
+        await service.retryPendingEdits()
+        XCTAssertEqual(fixture.server.detailCopies.map(\.first), ["orig"])
+        XCTAssertEqual(fixture.server.live.count, 1)
+        XCTAssertFalse(fixture.server.live.contains("orig"))
+    }
+
     /// The asset left behind is the first rotation's result, not the one the caller knew.
     func testARetryRetiresTheAssetThatWasActuallyReplaced() async throws {
         try await seedPhoto()

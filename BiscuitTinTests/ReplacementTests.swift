@@ -60,6 +60,7 @@ final class ReplacementTests: XCTestCase {
     private func stubHappyPath(uploadJSON: String = #"{"id":"new","status":"created"}"#) async {
         await recorder.stub(method: "GET", path: "/api/assets/old", json: Self.assetJSON(id: "old"))
         await recorder.stub(method: "POST", path: "/api/assets", json: uploadJSON, status: 201)
+        await recorder.stub(method: "PUT", path: "/api/assets/copy", json: "", status: 204)
         await recorder.stub(method: "PUT", path: "/api/assets/new", json: "{}")
         await recorder.stub(method: "DELETE", path: "/api/assets", json: "", status: 204)
     }
@@ -196,7 +197,7 @@ final class ReplacementTests: XCTestCase {
         XCTAssertEqual(ids, ["new"])
 
         let requests = await recorder.requests
-        let put = try XCTUnwrap(requests.first { $0.method == "PUT" }?.body)
+        let put = try XCTUnwrap(requests.first { $0.method == "PUT" && $0.path != "/api/assets/copy" }?.body)
         let putJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: put) as? [String: String])
         XCTAssertEqual(putJSON["dateTimeOriginal"], "2026-08-18T10:00:00.000+11:00")
 

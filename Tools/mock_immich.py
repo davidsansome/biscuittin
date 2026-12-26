@@ -195,7 +195,7 @@ def sync_lines(types):
                 "checksum": asset["checksum"], "fileCreatedAt": asset["fileCreatedAt"],
                 "fileModifiedAt": asset["fileModifiedAt"], "createdAt": asset["updatedAt"],
                 "localDateTime": asset["localDateTime"], "duration": asset["duration"],
-                "type": asset["type"], "deletedAt": TRASHED_AT.get(asset["id"]), "isFavorite": False,
+                "type": asset["type"], "deletedAt": TRASHED_AT.get(asset["id"]), "isFavorite": asset.get("isFavorite", False),
                 "visibility": asset.get("visibility", "timeline"),
                 "livePhotoVideoId": asset["livePhotoVideoId"], "stackId": None,
                 "libraryId": None, "width": asset["width"], "height": asset["height"],
@@ -788,6 +788,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not self._authorized():
             return self._send(401, {"message": "Authentication required"})
+        if path == "/api/assets/copy":
+            body = json.loads(raw or b"{}")
+            source, target = find_asset(body.get("sourceId")), find_asset(body.get("targetId"))
+            if source is None or target is None:
+                return self._send(400, {"message": "Not found or no asset.copy access"})
+            target["isFavorite"] = source.get("isFavorite", False)
+            touch(target["id"])
+            return self._send(204, b"")
         asset = find_asset(path.split("/")[-1])
         if asset is None:
             return self._send(404, {"message": "Asset not found"})

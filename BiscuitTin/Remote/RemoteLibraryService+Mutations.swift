@@ -16,8 +16,7 @@ extension RemoteLibraryService {
     /// either. So "rotate the server copy" has to be expressed as upload-the-rotated-file then
     /// trash the old asset.
     ///
-    /// Caveat worth knowing: the rotated copy is a *new* asset id, so server-side album
-    /// membership, favourites and ratings for that photo do not carry over.
+    /// The rotated copy is a *new* asset id. Albums, shared links and favorites are copied to it.
     func rotateRemote(immichID: String, clockwise: Bool, rotator: any AssetRotator) async throws {
         try await rotateRemote(immichID: immichID, quarterTurns: clockwise ? 1 : 3, rotator: rotator)
     }
@@ -268,6 +267,12 @@ extension RemoteLibraryService {
             if isDuplicate {
                 // The server may hold these bytes in its trash, which is no home for the photo.
                 try await ensureLive(immichID: newID, client: client)
+            }
+            do {
+                try await client.copyAssetDetails(from: oldID, to: newID)
+            } catch where RetryPolicy.kind(of: error) != .transient {
+                // An API key may lack this one permission. The edit itself matters more.
+                Log.immich.error("Couldn't copy albums to an edited photo: \(error.localizedDescription, privacy: .public)")
             }
             // The multipart timestamps only stick when the file carries no date of its own,
             // which is true of a rotated JPEG but not a remuxed video, and a duplicate keeps

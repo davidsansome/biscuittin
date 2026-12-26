@@ -195,9 +195,7 @@ extension RemoteLibraryService {
     /// landed locally, in whatever order, the current rendition already *is* the answer.
     ///
     /// This always overwrites a concurrent remote-side change — a deliberate, last-writer-wins
-    /// choice, not an attempt at conflict resolution. It matches D10's existing posture: a
-    /// rotation already produces a new asset id and drops server-side album membership in
-    /// favour of staying simple.
+    /// choice, not an attempt at conflict resolution.
     func pushLocalRendition(localIdentifier: String) async throws {
         activePushes[localIdentifier, default: 0] += 1
         defer {

@@ -1593,6 +1593,9 @@ From a full review of the app. Each was reproduced in a test or traced in the co
 - **Rotating an animated GIF kept only its first frame**, and on the server that replaced the
   original. Every frame of a GIF or animated PNG is now rotated. Where the result could not be
   animated, such as a WebP or a JPEG that Photos asks for, the rotation is refused.
+- **An edited photo left its albums, shared links and favorites.** Its replacement is a new asset.
+  `PUT /api/assets/copy` now carries them over before the old asset is trashed. An API key needs
+  the `asset.copy` permission for this; without it the edit still goes through.
 
 ### Live Photos (2026-12-22)
 

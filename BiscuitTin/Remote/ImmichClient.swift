@@ -322,6 +322,18 @@ actor ImmichClient {
         _ = try await dataForRequest(request)
     }
 
+    /// Gives one asset what the server keeps about another: albums, shared links, favorite, stack
+    /// and sidecar file.
+    func copyAssetDetails(from sourceID: String, to targetID: String) async throws {
+        struct Copy: Encodable { let sourceId, targetId: String }
+        var request = try makeRequest(path: "/api/assets/copy",
+                                      method: "PUT",
+                                      body: Copy(sourceId: sourceID, targetId: targetID),
+                                      timeout: Self.metadataTimeout)
+        await applyCredential(to: &request)
+        _ = try await dataForRequest(request)
+    }
+
     /// Pairs an uploaded video with its still, making the still a Live Photo. The server hides
     /// the video from the timeline if it was not hidden already.
     func linkLivePhoto(stillID: String, motionID: String) async throws {

@@ -19,6 +19,7 @@ final class FakeImmichServer: @unchecked Sendable {
     private var assets: [String: Asset] = [:]
     private var log: [String] = []
     private var uploads = 0
+    private var copies: [[String]] = []
     private var syncs = 0
     private var _isOffline = false
     private var _uploadDelay = 0.0
@@ -53,6 +54,8 @@ final class FakeImmichServer: @unchecked Sendable {
     func add(_ id: String, _ asset: Asset) { lock.withLock { assets[id] = asset } }
     func asset(_ id: String) -> Asset? { lock.withLock { assets[id] } }
     func trash(_ id: String) { lock.withLock { assets[id]?.isTrashed = true } }
+    /// Source and target of each copy of an asset's details.
+    var detailCopies: [[String]] { lock.withLock { copies } }
     func purge(_ id: String) { lock.withLock { assets[id] = nil } }
     func setMotion(_ motionID: String, of id: String) { lock.withLock { assets[id]?.motionID = motionID } }
     /// Answers the next matching request with `status`.
@@ -97,6 +100,9 @@ final class FakeImmichServer: @unchecked Sendable {
             let id = "new\(uploads)"
             assets[id] = Asset(checksum: checksum, file: Self.jpeg(in: body))
             return json(#"{"id":"\#(id)","status":"created"}"#, status: 201, delay: _uploadDelay)
+        case ("PUT", "/api/assets/copy"):
+            copies.append([object["sourceId"], object["targetId"]].compactMap { $0 as? String })
+            return json("", status: 204)
         case ("DELETE", "/api/assets"):
             guard ids.allSatisfy({ assets[$0] != nil }) else {
                 return json(#"{"message":"Not found or no asset.delete access"}"#, status: 400)
