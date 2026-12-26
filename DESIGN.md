@@ -1584,6 +1584,9 @@ From a full review of the app. Each was reproduced in a test or traced in the co
   and deletes a replacement one of them had already uploaded.
 - **Deleting a photo while its edit was being sent brought the edited copy back.** The edit now
   notices, once its upload is done, that the photo is gone, and deletes the new copy as well.
+- **An upload or edit that finished during a full sync lost its link to the photo**, which then
+  showed twice. The end of a full sync drops what the server did not mention; it now keeps what
+  this device sent after the sync began.
 
 ### Live Photos (2026-12-22)
 

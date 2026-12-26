@@ -474,6 +474,15 @@ actor RemoteLibraryService {
             let deferredPartnerShares = try PartnerStore.apply(batch.partners, in: db, encoder: encoder)
             var releasedLink = false
             var withheld = Set<String>()
+            let replaced = try Set(String.fetchAll(db, sql: "SELECT old_id FROM replaced_assets WHERE replaced_at >= ?",
+                                                   arguments: [startedAt.timeIntervalSince1970]))
+            let revived = try Set(String.fetchAll(db, sql: """
+                SELECT new_id FROM replaced_assets WHERE replaced_at >= ?
+                UNION
+                SELECT l.immich_id FROM facet_links l
+                JOIN backup_state b ON b.local_identifier = l.local_identifier AND b.checksum_hex = l.checksum_hex
+                WHERE l.immich_id IS NOT NULL AND b.state = 'uploaded' AND b.updated_at >= ?
+                """, arguments: [startedAt.timeIntervalSince1970, startedAt.timeIntervalSince1970]))
             let deletions = try Row.fetchAll(db, sql: "SELECT immich_id, confirmed_at FROM deleted_assets")
                 .reduce(into: [String: Double?]()) { $0.updateValue($1["confirmed_at"] as Double?, forKey: $1["immich_id"]) }
             for (id, asset) in batch.upserts {
@@ -492,6 +501,13 @@ actor RemoteLibraryService {
                     ?? RemoteAssetRecord(placeholderID: id)
                 record.apply(asset)
                 if let exif = batch.exifs[id] { record.apply(exif, encoder: encoder) }
+                // From before an edit replaced it. The next sync says that it is in the trash.
+                if !record.isTrashed, replaced.contains(id) { continue }
+                // Perhaps from before this device took it out of the trash. Asked for again next time.
+                if record.isTrashed, revived.contains(id) {
+                    withheld.formUnion(["AssetV2", "AssetExifV1"])
+                    continue
+                }
                 // Live, but deleted here. An answer from before the server accepted that is out of
                 // date, and the asset stays hidden. After it, the asset was restored on the server.
                 if !record.isTrashed, let deletion = deletions[id] {
@@ -555,7 +571,7 @@ actor RemoteLibraryService {
             }
 
             if let sweep {
-                try Self.removeUnmentioned(by: sweep, in: db)
+                try Self.removeUnmentioned(by: sweep, startedAt: startedAt, in: db)
                 try db.execute(sql: "DELETE FROM kv WHERE key = ?", arguments: [Cursor.unfinishedReplay])
             }
             if deferredPartnerShares { withheld.formUnion(["PartnerV1", "PartnerDeleteV1"]) }
@@ -567,9 +583,16 @@ actor RemoteLibraryService {
     /// the cache and applying the replay in one transaction used to. Backup state is deliberately
     /// not touched — on the same server, a photo uploaded and then deleted there must stay
     /// uploaded, or backup would restore it.
-    private static func removeUnmentioned(by sweep: ReplaySweep, in db: Database) throws {
+    ///
+    /// What this device put on the server since the replay began is kept: the answer can have been
+    /// prepared before it, and says nothing about it.
+    private static func removeUnmentioned(by sweep: ReplaySweep, startedAt: Date, in db: Database) throws {
+        let startedAt = startedAt.timeIntervalSince1970
         try sweep.load(into: db)
-        try db.execute(sql: "DELETE FROM remote_assets WHERE immich_id NOT IN (\(ReplaySweep.seen(.asset)))")
+        try db.execute(sql: """
+            DELETE FROM remote_assets WHERE immich_id NOT IN (\(ReplaySweep.seen(.asset)))
+              AND NOT (updated_at >= ? AND immich_id IN (SELECT new_id FROM replaced_assets))
+            """, arguments: [startedAt])
         // A link keeps its server half only where the replay stored that asset under that
         // checksum, as re-inserting the links would have. The local half always stays: a local
         // checksum is computed only while its backup_state row has none, so dropping it would
@@ -579,7 +602,11 @@ actor RemoteLibraryService {
             WHERE immich_id IS NOT NULL AND NOT EXISTS (
                 SELECT 1 FROM remote_assets r
                 WHERE r.immich_id = facet_links.immich_id AND r.checksum_hex = facet_links.checksum_hex)
-            """)
+              AND NOT (immich_id NOT IN (SELECT immich_id FROM remote_assets) AND EXISTS (
+                SELECT 1 FROM backup_state b
+                WHERE b.local_identifier = facet_links.local_identifier AND b.checksum_hex = facet_links.checksum_hex
+                  AND b.state = 'uploaded' AND b.updated_at >= ?))
+            """, arguments: [startedAt])
         try db.execute(sql: "DELETE FROM facet_links WHERE local_identifier IS NULL AND immich_id IS NULL")
         try PartnerStore.removeUnmentioned(assets: ReplaySweep.seen(.partnerAsset),
                                            partners: ReplaySweep.seen(.partner),

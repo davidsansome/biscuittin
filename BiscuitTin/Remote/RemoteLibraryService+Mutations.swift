@@ -83,8 +83,8 @@ extension RemoteLibraryService {
         // The bytes can come back to an asset that was itself replaced earlier.
         try db.execute(sql: "DELETE FROM replaced_assets WHERE old_id = ?", arguments: [newID])
         try db.execute(sql: "UPDATE replaced_assets SET new_id = ? WHERE new_id = ?", arguments: [newID, oldID])
-        try db.execute(sql: "INSERT OR REPLACE INTO replaced_assets (old_id, new_id) VALUES (?, ?)",
-                       arguments: [oldID, newID])
+        try db.execute(sql: "INSERT OR REPLACE INTO replaced_assets (old_id, new_id, replaced_at) VALUES (?, ?, ?)",
+                       arguments: [oldID, newID, Date().timeIntervalSince1970])
     }
 
     /// Returns false when the photo's current asset has changed and there may be more to do.

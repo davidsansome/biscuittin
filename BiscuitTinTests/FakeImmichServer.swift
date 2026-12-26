@@ -157,6 +157,13 @@ final class FakeImmichServer: @unchecked Sendable {
     }
 
     /// One `AssetV2` line of a sync, for an asset that is not trashed.
+    static func trashedSyncLine(_ id: String, checksumHex: String) -> String {
+        let line = syncLine(id, checksumHex: checksumHex)
+        let trashed = line.replacingOccurrences(of: #""deletedAt":null"#, with: #""deletedAt":"2026-08-18T10:00:00.000Z""#)
+        precondition(trashed != line)
+        return trashed
+    }
+
     static func syncLine(_ id: String, checksumHex: String) -> String {
         """
         {"type":"AssetV2","ack":"AssetV2|\(id)","data":{"id":"\(id)","originalFileName":"x.jpg",\

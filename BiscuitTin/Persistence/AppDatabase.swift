@@ -299,6 +299,12 @@ final class AppDatabase: @unchecked Sendable {
             }
         }
 
+        migrator.registerMigration("v12-replaced-at") { db in
+            try db.alter(table: "replaced_assets") { t in
+                t.add(column: "replaced_at", .double).notNull().defaults(to: 0)
+            }
+        }
+
         return migrator
     }
 }
