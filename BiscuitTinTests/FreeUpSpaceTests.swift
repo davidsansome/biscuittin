@@ -67,6 +67,62 @@ final class FreeUpSpaceTests: XCTestCase {
     }
 }
 
+// MARK: - Confirming with the server
+
+final class FreeUpSpaceConfirmationTests: XCTestCase {
+    private var fixture: RemoteFixture!
+
+    override func setUp() async throws { fixture = try RemoteFixture() }
+    override func tearDown() { fixture.tearDown() }
+
+    func testOnlyPhotosTheServerStillHasAreConfirmed() async throws {
+        for name in ["Kept", "Trashed", "Gone"] {
+            try await fixture.seed("r-\(name)", checksum: "sha-\(name)", local: name)
+        }
+        fixture.server.trash("r-Trashed")
+        fixture.server.purge("r-Gone")
+        let confirmed = try await fixture.service.confirmedOnServer(["Kept", "Trashed", "Gone"], livePhotos: [])
+        XCTAssertEqual(confirmed, ["Kept"])
+    }
+
+    func testLivePhotoNeedsItsVideoOnTheServer() async throws {
+        try await fixture.seed("r1", checksum: "s1", local: "StillOnly")
+        try await fixture.seed("r2", checksum: "s2", local: "Paired")
+        try await fixture.seed("r3", checksum: "s3", local: "VideoInTrash")
+        for (still, motion) in [("r2", "m2"), ("r3", "m3")] {
+            fixture.server.add(motion, .init(checksum: motion))
+            fixture.server.setMotion(motion, of: still)
+        }
+        fixture.server.trash("m3")
+        let all = ["StillOnly", "Paired", "VideoInTrash"]
+        let confirmed = try await fixture.service.confirmedOnServer(all, livePhotos: Set(all))
+        XCTAssertEqual(confirmed, ["Paired"])
+        let withMotion = try await fixture.service.localIdentifiersWithServerMotion()
+        XCTAssertFalse(withMotion.contains("VideoInTrash"))
+    }
+
+    /// A link to a version from before an edit must not vouch for the current one.
+    func testAnOldLinkDoesNotCount() async throws {
+        try await fixture.seed("r-new", checksum: "new", local: "L1")
+        fixture.server.add("r-old", .init(checksum: "old"))
+        fixture.server.purge("r-new")
+        try await fixture.database.writer().write { db in
+            try db.execute(sql: "INSERT INTO facet_links (checksum_hex, local_identifier, immich_id) VALUES ('old', 'L1', 'r-old')")
+        }
+        let confirmed = try await fixture.service.confirmedOnServer(["L1"], livePhotos: [])
+        XCTAssertEqual(confirmed, [])
+    }
+
+    func testNothingIsConfirmedOffline() async throws {
+        try await fixture.seed("r1", checksum: "s1", local: "L1")
+        fixture.server.isOffline = true
+        do {
+            _ = try await fixture.service.confirmedOnServer(["L1"], livePhotos: [])
+            XCTFail("an unreachable server must not confirm anything")
+        } catch {}
+    }
+}
+
 // MARK: - Files backup never sends
 
 final class FilesLeftBehindTests: XCTestCase {

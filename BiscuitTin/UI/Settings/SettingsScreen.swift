@@ -47,8 +47,8 @@ struct SettingsScreen: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Frees \(viewModel.freeUpSpacePlan.formattedBytes). These items stay on "
-                     + "your Immich server.")
+                Text("Frees \(viewModel.freeUpSpacePlan.formattedBytes). " + Self.freeUpSpaceICloudWarning
+                     + " These items stay on your Immich server.")
             }
             .task { viewModel.refreshSyncStatus() }
             .fullScreenCover(isPresented: $viewModel.showsSignInFlow) {
@@ -127,6 +127,9 @@ struct SettingsScreen: View {
         let noun = count == 1 ? "Item" : "Items"
         return "Remove \(count) \(noun) From \(deviceName)"
     }
+
+    static let freeUpSpaceICloudWarning =
+        "If you use iCloud Photos, they’re also deleted from iCloud and your other devices."
 
     static func freeUpSpaceSummary(formattedBytes: String, count: Int) -> String {
         let noun = count == 1 ? "item" : "items"
@@ -239,8 +242,9 @@ struct SettingsScreen: View {
         } header: {
             Text("Storage")
         } footer: {
-            Text("Removes these items from this \(DeviceName.current) only. They stay on your Immich server "
-                 + "and remain browsable here.")
+            Text("Deletes these items from Photos on this \(DeviceName.current). " + Self.freeUpSpaceICloudWarning
+                 + " They stay on your Immich server and remain browsable here. RAW+JPEG pairs and edited "
+                 + "photos are left out, because Immich doesn’t have their originals.")
         }
     }
 

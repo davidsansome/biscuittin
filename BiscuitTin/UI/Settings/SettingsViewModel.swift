@@ -300,6 +300,7 @@ final class SettingsViewModel: ObservableObject {
             guard let self else { return }
             defer { self.finishWork(workID) }
             let outcome = await self.photoActions.freeUpSpace(plan)
+            self.state = self.session.state
             if let error = outcome.firstError {
                 self.errorMessage = error.userMessage
             }

@@ -14,6 +14,17 @@ enum PartialRotationError: LocalizedError {
     }
 }
 
+/// Photos Free Up Space left alone after asking the server about them.
+struct MissingFromServerError: LocalizedError {
+    let count: Int
+
+    var errorDescription: String? {
+        count == 1
+            ? "1 item was kept because Immich no longer has it."
+            : "\(count) items were kept because Immich no longer has them."
+    }
+}
+
 /// Result of a batch action, reported per asset so partial failures stay visible (§11).
 struct ActionOutcome {
     var succeeded: [AssetID] = []
@@ -428,20 +439,44 @@ actor PhotoActionService {
         }
     }
 
-    /// Deletes only the local copies. The server copies and their `remote_assets` rows are
+    /// Deletes only the copies in the photo library, after confirming each one with the server.
+    /// With iCloud Photos on, that removes them from iCloud and the user's other devices too;
+    /// iOS offers no way to delete from one device alone. The server copies and their `remote_assets` rows are
     /// untouched; affected timeline stubs simply lose `hasLocal`.
     func freeUpSpace(_ plan: FreeUpSpacePlan) async -> ActionOutcome {
         var outcome = ActionOutcome()
         guard !plan.isEmpty else { return outcome }
         // The plan may have sat behind a confirmation while a photo was edited, so only what
         // still qualifies is deleted.
-        let assets = await deletableAssets(among: Set(plan.localIdentifiers))
-        guard !assets.isEmpty else { return outcome }
+        let candidates = await deletableAssets(among: Set(plan.localIdentifiers))
+        guard !candidates.isEmpty, let remoteLibrary else { return outcome }
+
+        let assets: [PHAsset]
+        do {
+            let livePhotos = candidates.filter { MediaKind($0) == .livePhoto }.map(\.localIdentifier)
+            let confirmed = try await remoteLibrary.confirmedOnServer(candidates.map(\.localIdentifier),
+                                                                      livePhotos: Set(livePhotos))
+            assets = candidates.filter { confirmed.contains($0.localIdentifier) }
+        } catch {
+            // Unconfirmed is not backed up. Nothing is deleted.
+            outcome.failures.append((AssetID(raw: "free-up-space"), error))
+            return outcome
+        }
+        let missing = candidates.count - assets.count
+        guard !assets.isEmpty else {
+            // The cache is behind; without this Settings would offer the same photos again.
+            _ = try? await remoteLibrary.syncStream(reset: false)
+            outcome.failures.append((AssetID(raw: "free-up-space"), MissingFromServerError(count: missing)))
+            return outcome
+        }
 
         do {
             try await editor.delete(assets: assets)
             let ids = assets.map { AssetID.local($0.localIdentifier) }
             outcome.succeeded = ids
+            if missing > 0 {
+                outcome.failures.append((AssetID(raw: "free-up-space"), MissingFromServerError(count: missing)))
+            }
             // The assets remain in the timeline, now as remote-only.
             await timelineStore.refresh()
             invalidateCaches(for: ids)
@@ -452,6 +487,8 @@ actor PhotoActionService {
         } catch {
             outcome.failures.append((AssetID(raw: "free-up-space"), error))
         }
+        // As above, but only now: a long sync before the delete would leave the check out of date.
+        if missing > 0 { _ = try? await remoteLibrary.syncStream(reset: false) }
         return outcome
     }
 

@@ -705,6 +705,96 @@ actor RemoteLibraryService {
         }
     }
 
+    /// Which of these photos the server itself says it still has, outside its trash.
+    ///
+    /// `locallyDeletable` reads the cache, which is as old as the last sync: a copy deleted on
+    /// the server since then still looks like a backup there.
+    /// - Parameter livePhotos: those that also need their video on the server.
+    func confirmedOnServer(_ identifiers: [String], livePhotos: Set<String>) async throws -> Set<String> {
+        guard !identifiers.isEmpty else { return [] }
+        let checksums = try await database.writer().read { db in
+            var items: [Immich.BulkUploadCheckItem] = []
+            for start in stride(from: 0, to: identifiers.count, by: Self.confirmationBatchSize) {
+                let batch = Array(identifiers[start..<min(start + Self.confirmationBatchSize, identifiers.count)])
+                // Joined on the checksum too: a link to an earlier version can outlive an edit.
+                items += try Row.fetchAll(db, sql: """
+                    SELECT b.local_identifier, b.checksum_hex FROM backup_state b
+                    JOIN facet_links l ON l.local_identifier = b.local_identifier
+                                      AND l.checksum_hex = b.checksum_hex
+                    WHERE b.state = 'uploaded' AND l.immich_id IS NOT NULL
+                      AND b.local_identifier IN (\(databaseQuestionMarks(count: batch.count)))
+                    """, arguments: StatementArguments(batch))
+                    .map { Immich.BulkUploadCheckItem(id: $0["local_identifier"], checksum: $0["checksum_hex"]) }
+            }
+            return items
+        }
+        let client = try makeClient()
+        let credential = session.credential
+        do {
+            var serverIDs: [String: String] = [:]
+            for start in stride(from: 0, to: checksums.count, by: Self.confirmationBatchSize) {
+                let batch = Array(checksums[start..<min(start + Self.confirmationBatchSize, checksums.count)])
+                for result in try await client.bulkUploadCheck(batch).results
+                where result.action == "reject" && result.reason == "duplicate" && result.isTrashed != true {
+                    serverIDs[result.id] = result.assetId
+                }
+            }
+            // The check covers a Live Photo's still alone.
+            let stills = serverIDs.filter { livePhotos.contains($0.key) }
+            let complete = try await stillsWithLiveVideo(stills, client: client)
+            try await forgetVideos(ofStills: stills.filter { !complete.contains($0.key) }.map(\.value))
+            return Set(serverIDs.keys).subtracting(livePhotos).union(complete)
+        } catch ImmichError.unauthorized {
+            session.markExpired(ifCredentialMatches: credential)
+            throw ImmichError.unauthorized
+        }
+    }
+
+    /// The photos, of these local identifier and server id pairs, whose video the server has too.
+    private func stillsWithLiveVideo(_ stills: [String: String], client: ImmichClient) async throws -> Set<String> {
+        @Sendable func liveAsset(_ id: String) async throws -> Immich.Asset? {
+            do {
+                let asset = try await client.assetInfo(id: id)
+                return asset.isTrashed == true ? nil : asset
+            } catch ImmichError.rejected, ImmichError.http(status: 404) {
+                return nil   // purged
+            }
+        }
+        return try await withThrowingTaskGroup(of: String?.self) { group in
+            var confirmed = Set<String>()
+            var remaining = stills.makeIterator()
+            func addNext() {
+                guard let (identifier, serverID) = remaining.next() else { return }
+                group.addTask {
+                    // The server can pair a still with a video that is in its trash.
+                    guard let motionID = try await liveAsset(serverID)?.livePhotoVideoId,
+                          try await liveAsset(motionID) != nil else { return nil }
+                    return identifier
+                }
+            }
+            for _ in 0..<6 { addNext() }
+            while let identifier = try await group.next() {
+                if let identifier { confirmed.insert(identifier) }
+                addNext()
+            }
+            return confirmed
+        }
+    }
+
+    /// Stops these counting as complete Live Photos, which a sync alone would not: it never says
+    /// that a video is in the trash.
+    private func forgetVideos(ofStills ids: [String]) async throws {
+        guard !ids.isEmpty else { return }
+        try await database.writer().write { db in
+            for id in ids {
+                try db.execute(sql: "UPDATE remote_assets SET live_photo_video_id = NULL WHERE immich_id = ?",
+                               arguments: [id])
+            }
+        }
+    }
+
+    private static let confirmationBatchSize = 500
+
     /// The Immich id paired with a local asset, when one is known.
     func immichID(forLocalIdentifier localIdentifier: String) throws -> String? {
         try database.writer().read { db in
